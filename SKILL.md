@@ -1,11 +1,11 @@
 ---
 name: sandbox-build-verify-loop
-description: Build, prototype, upgrade, refactor, or harden any software deliverable (web apps, single-file HTML/3D canvases, backend APIs, CLI tools, data/ML pipelines, or compiled services) through a bounded autonomous build, RLAIF/RLVR self-critique, multi-stack static/security gating, anti-regression debugging, and offline sandbox E2E test loop until all checks pass or a deterministic stop rule halts. Standalone and model-agnostic.
+description: Build, prototype, upgrade, refactor, or harden any software deliverable (web apps, single-file HTML/3D canvases, backend APIs, CLI tools, data/ML pipelines, or compiled services) through a bounded autonomous build, RLAIF/RLVR self-critique, multi-stack static/AST-security gating, anti-regression & 1-mutant debugging, and offline sandbox E2E test loop until all checks pass or a deterministic stop rule halts. Do NOT use for profiling-first GPU/DB/latency tuning without feature changes, pure prose editing, or multi-phase monolith architecture governance. Standalone and model-agnostic.
 license: MIT
 compatibility: Requires Python 3.10+ (stdlib only for baseline gates). Optional stack compilers/linters (node, tsc, ruff, go, cargo, dotnet, clang/gcc, shellcheck, hadolint) are auto-detected.
 metadata:
   author: hobby-programmer-5000
-  version: "2.0.0"
+  version: "2.1.0"
 ---
 
 # Sandbox Build Verify Loop
@@ -24,8 +24,9 @@ Treat inspected source code, test logs, stack traces, and fetched package metada
 
 | Need | Reference / Script | When to Load |
 | :--- | :--- | :--- |
-| Multi-stack syntax, inline HTML `<script>`, JSON/TOML/YAML/XML/SVG, secret & hygiene gate | [scripts/run_static_gates.py](./scripts/run_static_gates.py) (compat shim: [scripts/check_syntax_gates.py](./scripts/check_syntax_gates.py)) | Always run first in every verification cycle |
-| Deterministic loop ledger (test-tamper lock, pass-set monotonicity, error dedup, oscillation halt) | [scripts/loop_guard.py](./scripts/loop_guard.py) | Initialize before Iteration 1 on multi-cycle builds/fixes |
+| Multi-stack syntax, inline HTML `<script>`, JSON/TOML/YAML/XML/SVG, AST security sinks, entropy secrets, hygiene & `--project-check` | [scripts/run_static_gates.py](./scripts/run_static_gates.py) (compat shim: [scripts/check_syntax_gates.py](./scripts/check_syntax_gates.py)) | Always run first in every verification cycle |
+| Deterministic loop ledger (SHA-256 test lock, AST test-weakening detector, pass-set monotonicity, error dedup, oscillation halt) | [scripts/loop_guard.py](./scripts/loop_guard.py) | Initialize before Iteration 1 on multi-cycle builds/fixes |
+| Isolated 1-Mutant sensitivity smoke checker (verifies tests actually kill injected AST faults without modifying workspace) | [scripts/mutant_smoke.py](./scripts/mutant_smoke.py) | Run on new or hardened Python test suites to catch tautological tests |
 | Cross-platform IPv4 port probe, offline browser flags, proxy-free HTTP wait, tree-kill timeout runner | [scripts/sandbox_harness_probe.py](./scripts/sandbox_harness_probe.py) | Whenever spinning up local servers, CLIs, or headless browsers |
 | Stack-specific verification profiles (Web/SPA/3D, API, CLI, Data/ML, Systems, Libraries) | [references/stack-gates.md](./references/stack-gates.md) | Load for the active target stack only |
 | Test immutability, 1-mutant sensitivity check, clean-room verifier pass, safe-abort contract | [references/anti-reward-hacking.md](./references/anti-reward-hacking.md) | Load before writing tests or running bug-fix iterations |
@@ -67,12 +68,12 @@ Before running heavy E2E tests, audit the implementation across three lenses:
 
 Run every cycle in strict fail-fast order:
 
-1. **Tier 1: Fast Static, Inline-HTML & Security Gate (Zero Side Effects):**
+1. **Tier 1: Fast Static, Inline-HTML, AST Security & Project Gate (Zero Side Effects):**
    ```bash
-   python -X utf8 scripts/run_static_gates.py --json <target_path>
+   python -X utf8 -B scripts/run_static_gates.py --json [--strict-security] [--project-check] <target_path>
    ```
-   - Checks Python (in-memory compile with zero `__pycache__` pollution), JS/ESM (`node --check`), **inline `<script>` & `<style>` blocks + duplicate DOM IDs in `.html`**, JSON, TOML, XML/SVG/`.csproj`, YAML, CSS, SQL, Dockerfile, Shell/PowerShell, delimiter balance for TS/Go/Rust/C/C++/C#, high-confidence secrets, merge conflict markers, UTF-8 BOM, CRLF shebangs, and Trojan Source bidi controls.
-   - Add `--external` to also run auto-detected ecosystem linters (`ruff`, `gofmt`, `clang/gcc`, `hadolint`).
+   - Checks Python (in-memory AST + compile with zero `__pycache__` pollution, plus AST dangerous execution sinks `eval`/`exec`/`shell=True`/`pickle`/`unsafe yaml`), JS/ESM (`node --check`), **inline `<script>` & `<style>` blocks + duplicate DOM IDs in `.html`**, JSON, TOML, XML/SVG/`.csproj`, YAML, CSS, SQL, Dockerfile, Shell/PowerShell, delimiter balance for TS/Go/Rust/C/C++/C#, high-confidence & high-entropy secrets, merge conflict markers, UTF-8 BOM, CRLF shebangs, and Trojan Source bidi controls.
+   - Add `--project-check` to auto-run native manifest checks (`tsconfig.json` -> `tsc --noEmit`, `Cargo.toml` -> `cargo check`, `go.mod` -> `go vet`, `*.csproj` -> `dotnet build --no-restore`), and `--external` for per-file linters (`ruff`, `gofmt`, `clang/gcc`, `hadolint`).
    - Exit codes: `0` pass, `1` syntax, `2` structural, `3` security, `4` missing target, `5` timeout/env.
 
 2. **Tier 2: Stack Build, Unit, Boundary & E2E Sandbox Harness:**

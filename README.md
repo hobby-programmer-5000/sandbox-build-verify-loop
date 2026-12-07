@@ -1,10 +1,16 @@
 # sandbox-build-verify-loop
 
-> **Domain-agnostic, model-agnostic AI agent skill (v2.0.0) for autonomous software building, RLAIF/RLVR self-critique, multi-stack static/security gating, anti-regression loop control, and cross-platform offline sandbox E2E verification.**
+> **Domain-agnostic, model-agnostic AI agent skill (v2.1.0) for autonomous software building, RLAIF/RLVR self-critique, multi-stack static/AST-security gating, anti-regression & 1-mutant loop control, and cross-platform offline sandbox E2E verification.**
 
 `sandbox-build-verify-loop` turns multi-turn manual debugging into a disciplined, bounded execution loop. Built on the [Agent Skills open specification](https://agentskills.io/specification) with progressive disclosure (`SKILL.md` + on-demand `references/` + zero-dependency Python 3.10+ `scripts/`), it runs **100% standalone** with zero lock-in to any model or plugin.
 
-## What's New in v2.0.0
+## What's New in v2.1.0
+
+- **AST Dangerous-Sink, High-Entropy Secret & Project Build Checks (`scripts/run_static_gates.py`):** Detects Python `eval`/`exec`/`pickle.loads`/`shell=True`/unsafe `yaml.load` via AST, flags high-entropy credential assignments (`--strict-security`), and adds `--project-check` to auto-run `tsc --noEmit`, `cargo check`, `go vet`, and `dotnet build --no-restore` when manifests exist.
+- **AST Test-Weakening Guard (`scripts/loop_guard.py`):** Catches newly injected `assert True`, constant-only assertions, `except: pass`, and `@skip`/`@xfail` weakeners even when `--allow-test-update` is enabled.
+- **Isolated 1-Mutant Sensitivity Smoke Checker (`scripts/mutant_smoke.py`):** Copies the project into an isolated temp sandbox (never touching workspace files), injects localized Python AST mutations (`<`/`<=`, `>`/`>=`, `==`/`!=`, `True`/`False`, `+`/`-`), and exits `1` if the test suite fails to kill at least one fault.
+
+## Highlights from v2.0.0
 
 - **Multi-Stack & Inline-HTML Static Gate (`scripts/run_static_gates.py`):**
   - Covers Python (in-memory `compile()` with **zero `__pycache__` pollution**), JS/ESM (`node --check`), **inline `<script>` (classic/module/JSON/importmap), `<style>`, and duplicate DOM IDs in `.html` files**, JSON, TOML, XML/SVG/`.csproj`, YAML, CSS, SQL, Dockerfile, Shell (`sh -n`), PowerShell parser, and delimiter checks for TS/Go/Rust/C/C++/C#/Java/Kotlin, plus optional `--external` auto-detection (`ruff`, `gofmt`, `clang/gcc`, `hadolint`).
@@ -35,11 +41,12 @@ python -X utf8 -B -m unittest discover -s tests -v
 
 ```text
 sandbox-build-verify-loop/
-├── SKILL.md                           # Core agent skill specification (v2.0.0)
+├── SKILL.md                           # Core agent skill specification (v2.1.0)
 ├── scripts/
-│   ├── run_static_gates.py            # Multi-stack syntax, inline-HTML & security gate
+│   ├── run_static_gates.py            # Multi-stack syntax, inline-HTML, AST-security & --project-check gate
 │   ├── check_syntax_gates.py          # Backward-compatible CLI/import wrapper
-│   ├── loop_guard.py                  # Ledger, anti-tamper, regression & oscillation guard
+│   ├── loop_guard.py                  # Ledger, SHA-256/AST anti-tamper, regression & oscillation guard
+│   ├── mutant_smoke.py                # Isolated temp-sandbox 1-mutant test sensitivity verifier
 │   └── sandbox_harness_probe.py       # IPv4 port, offline browser flags & tree-kill runner
 ├── references/
 │   ├── stack-gates.md                 # Per-stack verification profiles

@@ -20,6 +20,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import os
@@ -82,12 +83,43 @@ def _sha256_file(path: pathlib.Path) -> str:
     return h.hexdigest()
 
 
-def _count_assertions(path: pathlib.Path) -> int:
+def _analyze_test_integrity(path: pathlib.Path) -> tuple[int, int]:
+    """Return (assertion_count, weak_pattern_count).
+    For Python test files, uses AST to count tautological `assert True`, constant-only `assert 1 == 1`,
+    broad `except: pass`, and `@pytest.mark.skip`/`@unittest.skip`/`@pytest.mark.xfail` weakeners.
+    """
     try:
         text = path.read_text(encoding="utf-8", errors="ignore")
     except OSError:
-        return 0
-    return len(ASSERT_TOKEN_RX.findall(text))
+        return 0, 0
+    assert_cnt = len(ASSERT_TOKEN_RX.findall(text))
+    weak_cnt = 0
+    if path.suffix.lower() == ".py":
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:
+            return assert_cnt, 0
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assert):
+                if isinstance(node.test, ast.Constant) and bool(node.test.value):
+                    weak_cnt += 1
+                elif (
+                    isinstance(node.test, ast.Compare)
+                    and isinstance(node.test.left, ast.Constant)
+                    and all(isinstance(c, ast.Constant) for c in node.test.comparators)
+                ):
+                    weak_cnt += 1
+            elif isinstance(node, ast.ExceptHandler):
+                if len(node.body) == 1 and isinstance(node.body[0], ast.Pass):
+                    weak_cnt += 1
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                for dec in node.decorator_list:
+                    dec_txt = ast.unparse(dec) if hasattr(ast, "unparse") else ""
+                    if re.search(r"\b(?:skip|skipIf|skipUnless|xfail)\b", dec_txt):
+                        weak_cnt += 1
+    else:
+        weak_cnt += len(re.findall(r"\b(?:it|test|describe)\.(?:skip|todo)\s*\(", text))
+    return assert_cnt, weak_cnt
 
 
 def snapshot_tests(root: pathlib.Path) -> dict[str, dict[str, Any]]:
@@ -102,9 +134,11 @@ def snapshot_tests(root: pathlib.Path) -> dict[str, dict[str, Any]]:
             fp = pathlib.Path(dirpath) / fn
             if in_test_dir or TEST_FILE_RX.search(fn):
                 rel = fp.relative_to(root).as_posix()
+                acnt, wcnt = _analyze_test_integrity(fp)
                 snap[rel] = {
                     "sha256": _sha256_file(fp),
-                    "assertions": _count_assertions(fp),
+                    "assertions": acnt,
+                    "weak_patterns": wcnt,
                 }
     return snap
 
@@ -197,19 +231,32 @@ def cmd_record(args: argparse.Namespace) -> int:
     sig = error_signature(err_text)
     diff_fp = workspace_diff_fingerprint(root)
 
-    # 1. Test tampering check
+    # 1. Test tampering & AST weakening check
     tampered: list[dict[str, Any]] = []
-    if root and ledger.get("baseline_tests") and not args.allow_test_update:
+    if root and ledger.get("baseline_tests"):
         current_tests = snapshot_tests(root)
         for rel, base_info in ledger["baseline_tests"].items():
             cur_info = current_tests.get(rel)
-            if cur_info is None:
-                tampered.append({"file": rel, "reason": "deleted"})
-            elif cur_info["sha256"] != base_info["sha256"]:
-                reason = (
-                    f"modified (assertions {base_info['assertions']} -> {cur_info['assertions']})"
-                )
-                tampered.append({"file": rel, "reason": reason})
+            if not args.allow_test_update:
+                if cur_info is None:
+                    tampered.append({"file": rel, "reason": "deleted"})
+                elif cur_info["sha256"] != base_info["sha256"]:
+                    reason = (
+                        f"modified (assertions {base_info['assertions']} -> {cur_info['assertions']}, "
+                        f"weak_patterns {base_info.get('weak_patterns', 0)} -> {cur_info.get('weak_patterns', 0)})"
+                    )
+                    tampered.append({"file": rel, "reason": reason})
+            elif cur_info is not None:
+                # Even during legitimate spec-driven test updates, catch newly injected test weakeners!
+                base_w = int(base_info.get("weak_patterns", 0))
+                cur_w = int(cur_info.get("weak_patterns", 0))
+                if cur_w > base_w:
+                    tampered.append(
+                        {
+                            "file": rel,
+                            "reason": f"test weakening injected (skip/xfail/assert-True/except-pass {base_w} -> {cur_w})",
+                        }
+                    )
 
     # 2. Monotonic pass-set regression check
     history: list[dict[str, Any]] = ledger["iterations"]

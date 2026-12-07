@@ -6,7 +6,9 @@ Autonomous verification loops fail in two opposite ways: (1) burning iterations 
 
 ## 1. Test-File Immutability & Anti-Tampering
 
-- Run `python -X utf8 scripts/loop_guard.py init --root <dir>` **before** starting repair iterations. It hashes all discovered test files (`test_*`, `*_test.*`, `*.test.*`, `*.spec.*`, `tests/**`) and counts assertion tokens.
+- Run `python -X utf8 -B scripts/loop_guard.py init --root <dir>` **before** starting repair iterations. It hashes all discovered test files (`test_*`, `*_test.*`, `*.test.*`, `*.spec.*`, `tests/**`) and runs an AST test-integrity scan counting real assertions and weakening anti-patterns (`assert True`, constant-only `assert 1 == 1`, `except: pass`, `@pytest.mark.skip`, `@unittest.skip`, `@pytest.mark.xfail`).
+- Even when `--allow-test-update` is passed for a legitimate spec change, newly injected test-weakening anti-patterns still trigger `TEST_TAMPERING_DETECTED` (`exit 13`).
+- For Python deliverables, run `python -X utf8 -B scripts/mutant_smoke.py --root <dir> --source <rel.py> --test-cmd "<cmd>" --json` to verify in an isolated temp sandbox that injected AST faults (`<`/`<=`, `==`/`!=`, `True`/`False`, `+`/`-`) are actually killed by the test suite.
 - During a bug-fix cycle, modifying or deleting a locked test triggers `TEST_TAMPERING_DETECTED` (`exit 13`).
 - **Forbidden shortcuts:**
   - Deleting or weakening assertions (`assertEqual` -> `assertTrue(True)` or overly permissive tolerances).

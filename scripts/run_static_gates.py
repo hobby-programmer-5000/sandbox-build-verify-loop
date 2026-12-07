@@ -16,8 +16,10 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import ast
 import html.parser
 import json
+import math
 import os
 import pathlib
 import re
@@ -301,10 +303,124 @@ def _check_node_script(
     return []
 
 
+def _shannon_entropy(s: str) -> float:
+    if not s:
+        return 0.0
+    counts: dict[str, int] = {}
+    for ch in s:
+        counts[ch] = counts.get(ch, 0) + 1
+    n = float(len(s))
+    return -sum((c / n) * math.log2(c / n) for c in counts.values())
+
+
+ENTROPY_ASSIGN_RX = re.compile(
+    r"\b[A-Za-z0-9_]*(?:SECRET|TOKEN|API_?KEY|PASSWORD|PASSWD|PRIVATE_?KEY)[A-Za-z0-9_]*\s*[:=]\s*['\"]([A-Za-z0-9+/=_\-]{20,})['\"]",
+    re.I,
+)
+
+
+def _scan_python_ast_sinks(pstr: str, tree: ast.AST, lines: list[str], strict: bool) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Detect dangerous Python execution sinks via AST (suppressible per line with `# gate:ignore`)."""
+    errs: list[dict[str, Any]] = []
+    warns: list[dict[str, Any]] = []
+    bucket = errs if strict else warns
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        lno = getattr(node, "lineno", 1)
+        if 1 <= lno <= len(lines) and "gate:ignore" in lines[lno - 1]:
+            continue
+        func_name = ""
+        if isinstance(node.func, ast.Name):
+            func_name = node.func.id
+        elif isinstance(node.func, ast.Attribute):
+            owner = node.func.value.id if isinstance(node.func.value, ast.Name) else ""
+            func_name = f"{owner}.{node.func.attr}" if owner else node.func.attr
+
+        if func_name in {"eval", "exec"}:
+            bucket.append({"file": pstr, "category": "security", "gate": f"ast_{func_name}", "message": f"Line {lno}: dangerous dynamic execution call '{func_name}()'"})
+        elif func_name in {"pickle.loads", "pickle.load"}:
+            bucket.append({"file": pstr, "category": "security", "gate": "ast_pickle_load", "message": f"Line {lno}: unsafe deserialization '{func_name}()'"})
+        elif func_name == "yaml.load":
+            has_safe = any(
+                kw.arg == "Loader" and isinstance(kw.value, (ast.Name, ast.Attribute)) and "Safe" in (getattr(kw.value, "id", "") or getattr(kw.value, "attr", ""))
+                for kw in node.keywords
+            )
+            if not has_safe:
+                bucket.append({"file": pstr, "category": "security", "gate": "ast_unsafe_yaml", "message": f"Line {lno}: yaml.load() without SafeLoader"})
+        elif func_name.startswith("subprocess."):
+            for kw in node.keywords:
+                if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                    bucket.append({"file": pstr, "category": "security", "gate": "ast_shell_true", "message": f"Line {lno}: '{func_name}(..., shell=True)' command-injection risk"})
+    return errs, warns
+
+
+def _run_project_checks(targets: list[pathlib.Path], timeout: int, skipped_tools: set[str]) -> list[dict[str, Any]]:
+    """Auto-detect project manifests (tsconfig, Cargo.toml, go.mod, *.csproj) and run native build/type checks."""
+    errors: list[dict[str, Any]] = []
+    seen_dirs: set[pathlib.Path] = set()
+    for t in targets:
+        d = t.resolve() if t.is_dir() else t.resolve().parent
+        if d in seen_dirs or not d.is_dir():
+            continue
+        seen_dirs.add(d)
+
+        # TypeScript
+        if (d / "tsconfig.json").exists():
+            tsc = shutil.which("tsc")
+            npx = shutil.which("npx")
+            cmd = [tsc, "--noEmit", "-p", str(d / "tsconfig.json")] if tsc else ([npx, "--no-install", "tsc", "--noEmit", "-p", str(d / "tsconfig.json")] if npx else None)
+            if cmd:
+                rc, out, err = _run_tool(cmd, timeout)
+                if rc == 124:
+                    errors.append({"file": str(d / "tsconfig.json"), "category": "timeout", "gate": "project_tsc", "message": err})
+                elif rc != 0:
+                    errors.append({"file": str(d / "tsconfig.json"), "category": "syntax", "gate": "project_tsc", "message": (out or err)[:400]})
+            else:
+                skipped_tools.add("tsc")
+
+        # Rust
+        if (d / "Cargo.toml").exists():
+            cargo = shutil.which("cargo")
+            if cargo:
+                rc, out, err = _run_tool([cargo, "check", "--manifest-path", str(d / "Cargo.toml"), "--all-targets"], timeout)
+                if rc != 0:
+                    errors.append({"file": str(d / "Cargo.toml"), "category": "timeout" if rc == 124 else "syntax", "gate": "project_cargo_check", "message": (err or out)[:400]})
+            else:
+                skipped_tools.add("cargo")
+
+        # Go
+        if (d / "go.mod").exists():
+            go_bin = shutil.which("go")
+            if go_bin:
+                try:
+                    proc = subprocess.run([go_bin, "vet", "./..."], cwd=str(d), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, env=_clean_env())
+                    if proc.returncode != 0:
+                        errors.append({"file": str(d / "go.mod"), "category": "syntax", "gate": "project_go_vet", "message": (proc.stderr or proc.stdout).strip()[:400]})
+                except subprocess.TimeoutExpired:
+                    errors.append({"file": str(d / "go.mod"), "category": "timeout", "gate": "project_go_vet", "message": f"go vet timed out after {timeout}s"})
+            else:
+                skipped_tools.add("go")
+
+        # C# / .NET
+        csprojs = list(d.glob("*.csproj"))
+        if csprojs:
+            dotnet = shutil.which("dotnet")
+            if dotnet:
+                for cs in csprojs:
+                    rc, out, err = _run_tool([dotnet, "build", str(cs), "--no-restore", "-nologo"], timeout)
+                    if rc != 0:
+                        errors.append({"file": str(cs), "category": "timeout" if rc == 124 else "syntax", "gate": "project_dotnet_build", "message": (out or err)[:400]})
+            else:
+                skipped_tools.add("dotnet")
+    return errors
+
+
 def _scan_security_and_hygiene(
-    path: pathlib.Path, raw_bytes: bytes, text: str
+    path: pathlib.Path, raw_bytes: bytes, text: str, *, strict_security: bool = False
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Return (errors, warnings) for security, Trojan Source, BOM/CRLF shebangs, and conflict markers."""
+    """Return (errors, warnings) for security, Trojan Source, entropy secrets, BOM/CRLF shebangs, and conflict markers."""
     errors: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
     pstr = str(path)
@@ -324,7 +440,7 @@ def _scan_security_and_hygiene(
             }
         )
 
-    # 2. High-confidence secret literals
+    # 2. High-confidence secret literals & high-entropy secret assignments
     for line_no, line in enumerate(text.splitlines(), 1):
         if "gate:ignore" in line:
             continue
@@ -338,6 +454,21 @@ def _scan_security_and_hygiene(
                         "message": f"Line {line_no}: high-confidence secret pattern '{rule_name}' detected",
                     }
                 )
+        em = ENTROPY_ASSIGN_RX.search(line)
+        if em:
+            val = em.group(1)
+            if not any(ph in val.lower() for ph in ("example", "placeholder", "dummy", "changeme", "your_")):
+                ent = _shannon_entropy(val)
+                if ent >= 4.0:
+                    bucket = errors if strict_security else warnings
+                    bucket.append(
+                        {
+                            "file": pstr,
+                            "category": "security",
+                            "gate": "high_entropy_secret",
+                            "message": f"Line {line_no}: suspicious high-entropy credential literal (H={ent:.2f} bits/char)",
+                        }
+                    )
 
     # 3. Git merge conflict markers
     for m in CONFLICT_MARKER_RX.finditer(text):
@@ -385,6 +516,7 @@ def check_file(
     *,
     timeout: int = 15,
     enable_security: bool = True,
+    strict_security: bool = False,
     enable_external: bool = False,
     skipped_tools: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -421,16 +553,18 @@ def check_file(
         return errors, warnings
 
     if enable_security:
-        sec_err, sec_warn = _scan_security_and_hygiene(path, raw_bytes, text)
+        sec_err, sec_warn = _scan_security_and_hygiene(path, raw_bytes, text, strict_security=strict_security)
         errors.extend(sec_err)
         warnings.extend(sec_warn)
 
     node_bin = shutil.which("node")
 
-    # --- Python (in-memory compile: zero __pycache__ pollution!) ---
+    # --- Python (in-memory AST + compile: zero __pycache__ pollution!) ---
     if suffix in {".py", ".pyw"}:
+        src_clean = text.lstrip("\ufeff")
         try:
-            compile(text.lstrip("\ufeff"), pstr, "exec")
+            tree = ast.parse(src_clean, filename=pstr)
+            compile(tree, pstr, "exec")
         except (SyntaxError, ValueError) as exc:
             errors.append(
                 {
@@ -440,6 +574,11 @@ def check_file(
                     "message": f"{type(exc).__name__}: {exc}",
                 }
             )
+        else:
+            if enable_security:
+                ast_err, ast_warn = _scan_python_ast_sinks(pstr, tree, src_clean.splitlines(), strict_security)
+                errors.extend(ast_err)
+                warnings.extend(ast_warn)
         if enable_external:
             ruff_bin = shutil.which("ruff")
             if ruff_bin:
@@ -712,11 +851,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("targets", nargs="+", help="Files or directories to verify.")
     p.add_argument("--json", action="store_true", help="Emit machine-readable JSON report to stdout.")
-    p.add_argument("--no-security", action="store_true", help="Disable secret/Trojan-Source/conflict checks.")
+    p.add_argument("--no-security", action="store_true", help="Disable secret/Trojan-Source/AST-sink/conflict checks.")
+    p.add_argument(
+        "--strict-security",
+        action="store_true",
+        help="Promote Python AST dangerous sinks (eval/exec/shell=True/pickle/unsafe yaml) and high-entropy secret warnings to exit-3 errors.",
+    )
     p.add_argument(
         "--external",
         action="store_true",
-        help="Also invoke auto-detected external linters/compilers (ruff, gofmt, clang/gcc, hadolint).",
+        help="Also invoke auto-detected external per-file linters/compilers (ruff, gofmt, clang/gcc, hadolint).",
+    )
+    p.add_argument(
+        "--project-check",
+        action="store_true",
+        help="Auto-detect project manifests (tsconfig.json, Cargo.toml, go.mod, *.csproj) and run native build/type checks.",
     )
     p.add_argument("--timeout", type=int, default=15, help="Per-tool subprocess timeout in seconds (default: 15).")
     p.add_argument(
@@ -767,11 +916,15 @@ def main(argv: list[str] | None = None) -> int:
             fp,
             timeout=args.timeout,
             enable_security=not args.no_security,
+            strict_security=args.strict_security,
             enable_external=args.external,
             skipped_tools=skipped_tools,
         )
         all_errors.extend(errs)
         all_warnings.extend(warns)
+
+    if args.project_check:
+        all_errors.extend(_run_project_checks(targets, max(args.timeout, 30), skipped_tools))
 
     exit_code = _compute_exit_code(all_errors)
     payload = {

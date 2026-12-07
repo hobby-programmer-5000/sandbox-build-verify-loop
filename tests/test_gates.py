@@ -17,6 +17,7 @@ RUN_GATES = SCRIPTS_DIR / "run_static_gates.py"
 COMPAT_GATES = SCRIPTS_DIR / "check_syntax_gates.py"
 LOOP_GUARD = SCRIPTS_DIR / "loop_guard.py"
 HARNESS_PROBE = SCRIPTS_DIR / "sandbox_harness_probe.py"
+MUTANT_SMOKE = SCRIPTS_DIR / "mutant_smoke.py"
 
 
 def _py(*args: str) -> subprocess.CompletedProcess[str]:
@@ -219,6 +220,90 @@ class TestSandboxHarnessProbe(unittest.TestCase):
         )
         self.assertEqual(rt.returncode, 5)
         self.assertEqual(json.loads(rt.stdout)["status"], "TIMEOUT")
+
+
+class TestV21Hardening(unittest.TestCase):
+    def test_ast_sinks_and_high_entropy_secret_under_strict_security(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td) / "risky.py"
+            fake_ent = "9fK2mP8qR4vW" + "7xZ1bN5cD3hJ6tL0yU"
+            p.write_text(
+                "import subprocess\n"
+                f"API_SECRET = '{fake_ent}'\n"
+                "def run(x):\n"
+                "    eval(x)\n"
+                "    subprocess.run(x, shell=True)\n",
+                encoding="utf-8",
+            )
+            res = _py(str(RUN_GATES), "--json", "--strict-security", str(p))
+            self.assertEqual(res.returncode, 3)
+            gates = {e["gate"] for e in json.loads(res.stdout)["errors"]}
+            self.assertIn("high_entropy_secret", gates)
+            self.assertIn("ast_eval", gates)
+            self.assertIn("ast_shell_true", gates)
+
+    def test_loop_guard_catches_ast_test_weakening_even_with_allow_test_update(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            proj = pathlib.Path(td) / "proj"
+            tdir = proj / "tests"
+            tdir.mkdir(parents=True)
+            tf = tdir / "test_calc.py"
+            tf.write_text("def test_add():\n    x = 2 + 2\n    assert x == 4\n", encoding="utf-8")
+            ledger = pathlib.Path(td) / "l.json"
+            _py(str(LOOP_GUARD), "init", "--root", str(proj), "--state", str(ledger))
+
+            # Inject skip decorator + assert True even with --allow-test-update -> exit 13!
+            tf.write_text(
+                "import unittest\n"
+                "@unittest.skip('flaky')\n"
+                "def test_add():\n"
+                "    assert True\n",
+                encoding="utf-8",
+            )
+            r = _py(str(LOOP_GUARD), "record", "--state", str(ledger), "--passed", "test_add", "--allow-test-update")
+            self.assertEqual(r.returncode, 13)
+            self.assertEqual(json.loads(r.stdout)["decision"], "TEST_TAMPERING_DETECTED")
+
+    def test_mutant_smoke_passes_on_real_tests_and_fails_on_tautological_tests(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            proj = pathlib.Path(td) / "proj"
+            proj.mkdir()
+            (proj / "calc.py").write_text(
+                "def is_adult(age: int) -> bool:\n"
+                "    return age >= 18\n"
+                "def add(a: int, b: int) -> int:\n"
+                "    return a + b\n",
+                encoding="utf-8",
+            )
+            (proj / "test_good.py").write_text(
+                "import unittest, calc\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_bounds(self):\n"
+                "        self.assertTrue(calc.is_adult(18))\n"
+                "        self.assertFalse(calc.is_adult(17))\n"
+                "        self.assertEqual(calc.add(2, 3), 5)\n",
+                encoding="utf-8",
+            )
+            (proj / "test_fake.py").write_text(
+                "import unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_nothing(self):\n"
+                "        self.assertTrue(True)\n",
+                encoding="utf-8",
+            )
+            rg = _py(
+                str(MUTANT_SMOKE), "--root", str(proj), "--source", "calc.py",
+                "--test-cmd", "python -m unittest test_good.py", "--json",
+            )
+            self.assertEqual(rg.returncode, 0, rg.stdout + rg.stderr)
+            self.assertGreaterEqual(json.loads(rg.stdout)["mutants_killed"], 1)
+
+            rb = _py(
+                str(MUTANT_SMOKE), "--root", str(proj), "--source", "calc.py",
+                "--test-cmd", "python -m unittest test_fake.py", "--json",
+            )
+            self.assertEqual(rb.returncode, 1, rb.stdout + rb.stderr)
+            self.assertEqual(json.loads(rb.stdout)["mutants_killed"], 0)
 
 
 if __name__ == "__main__":
