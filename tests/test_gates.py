@@ -1,0 +1,225 @@
+"""Self-tests for sandbox-build-verify-loop v2.0 deterministic gate scripts."""
+from __future__ import annotations
+
+import http.server
+import json
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+RUN_GATES = SCRIPTS_DIR / "run_static_gates.py"
+COMPAT_GATES = SCRIPTS_DIR / "check_syntax_gates.py"
+LOOP_GUARD = SCRIPTS_DIR / "loop_guard.py"
+HARNESS_PROBE = SCRIPTS_DIR / "sandbox_harness_probe.py"
+
+
+def _py(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-X", "utf8", "-B", *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+    )
+
+
+class TestStaticGates(unittest.TestCase):
+    def test_self_repo_passes_cleanly_without_pycache(self) -> None:
+        res = _py(str(RUN_GATES), "--json", str(REPO_ROOT))
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        data = json.loads(res.stdout)
+        self.assertEqual(data["status"], "PASS")
+        self.assertEqual(data["error_count"], 0)
+        self.assertGreaterEqual(data["checked_files"], 5)
+
+    def test_compat_shim_passes(self) -> None:
+        res = _py(str(COMPAT_GATES), str(SCRIPTS_DIR))
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("[PASS]", res.stdout)
+
+    def test_catches_python_syntax_without_writing_pyc(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bad = pathlib.Path(td) / "bad.py"
+            bad.write_text("def broken(:\n    pass\n", encoding="utf-8")
+            res = _py(str(RUN_GATES), "--json", str(td))
+            self.assertEqual(res.returncode, 1)
+            data = json.loads(res.stdout)
+            self.assertEqual(data["errors"][0]["gate"], "python_compile")
+            self.assertFalse((pathlib.Path(td) / "__pycache__").exists())
+
+    def test_catches_html_inline_script_and_duplicate_id(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            html_file = pathlib.Path(td) / "app.html"
+            html_file.write_text(
+                "<!doctype html><html><body>"
+                "<div id='dup'>a</div><div id='dup'>b</div>"
+                "<script type='application/json'>{bad json}</script>"
+                "<script>function f( { return 1; }</script>"
+                "<style>body { color: red;</style>"
+                "</body></html>",
+                encoding="utf-8",
+            )
+            res = _py(str(RUN_GATES), "--json", str(html_file))
+            self.assertEqual(res.returncode, 1)
+            data = json.loads(res.stdout)
+            gates = {e["gate"] for e in data["errors"]}
+            self.assertIn("html_duplicate_id", gates)
+            self.assertIn("html_inline_json#1", gates)
+            self.assertIn("html_inline_css#1", gates)
+            if shutil.which("node"):
+                self.assertIn("node --check", gates)
+
+    def test_catches_secrets_conflict_crlf_and_bidi(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            # Secret + Trojan Source bidi (constructed dynamically so this test file itself stays clean)
+            fake_aws = "AKIA" + "0123456789ABCDEF"
+            (d / "leak.py").write_text(f"TOKEN = '{fake_aws}'\n", encoding="utf-8")
+            (d / "bidi.py").write_text("x = '\u202eabc'\n", encoding="utf-8")
+            (d / "conflict.txt").write_text("<<<<<<< HEAD\na\n=======\nb\n>>>>>>> main\n", encoding="utf-8")
+            (d / "script.sh").write_bytes(b"#!/usr/bin/env bash\r\necho hi\r\n")
+            (d / "bad.json").write_text('{"a": 1,}', encoding="utf-8")
+            (d / "bad.svg").write_text("<svg><text>unclosed</svg>", encoding="utf-8")
+            (d / "Dockerfile").write_text("RUN echo missing-from\n", encoding="utf-8")
+
+            res = _py(str(RUN_GATES), "--json", str(d))
+            self.assertEqual(res.returncode, 3)  # Security takes highest priority
+            data = json.loads(res.stdout)
+            gates = {e["gate"] for e in data["errors"]}
+            self.assertIn("aws_access_key", gates)
+            self.assertIn("trojan_source_bidi", gates)
+            self.assertIn("crlf_shebang", gates)
+            self.assertIn("json_parse", gates)
+            self.assertIn("xml_parse", gates)
+            self.assertIn("dockerfile_from", gates)
+
+    def test_excludes_node_modules_and_missing_target_returns_4(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            nm = pathlib.Path(td) / "node_modules"
+            nm.mkdir()
+            (nm / "broken.py").write_text("def x(:\n", encoding="utf-8")
+            (pathlib.Path(td) / "ok.py").write_text("x = 1\n", encoding="utf-8")
+            res = _py(str(RUN_GATES), "--json", str(td))
+            self.assertEqual(res.returncode, 0, res.stdout)
+
+        res_miss = _py(str(RUN_GATES), "--json", "/nonexistent_path_xyz_12345")
+        self.assertEqual(res_miss.returncode, 4)
+
+
+class TestLoopGuard(unittest.TestCase):
+    def test_identical_error_oscillation_regression_and_tamper(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            proj = pathlib.Path(td) / "proj"
+            tests_dir = proj / "tests"
+            tests_dir.mkdir(parents=True)
+            tfile = tests_dir / "test_app.py"
+            tfile.write_text("def test_ok():\n    assert 1 == 1\n", encoding="utf-8")
+            ledger = pathlib.Path(td) / "ledger.json"
+
+            # Init
+            r0 = _py(str(LOOP_GUARD), "init", "--root", str(proj), "--state", str(ledger), "--max-iterations", "5")
+            self.assertEqual(r0.returncode, 0, r0.stdout)
+            self.assertEqual(json.loads(r0.stdout)["locked_test_files"], 1)
+
+            # Iter 1: test_a passes, test_b fails
+            r1 = _py(
+                str(LOOP_GUARD), "record", "--state", str(ledger),
+                "--passed", "test_a", "--failed", "test_b",
+                "--error-text", "2026-12-07T08:00:00Z pid=111 127.0.0.1:50001 AssertionError: expected 2",
+            )
+            self.assertEqual(r1.returncode, 0)
+            self.assertEqual(json.loads(r1.stdout)["decision"], "CONTINUE")
+
+            # Iter 2: identical error with different volatile timestamp/pid/port -> exit 10
+            r2 = _py(
+                str(LOOP_GUARD), "record", "--state", str(ledger),
+                "--passed", "test_a", "--failed", "test_b",
+                "--error-text", "2026-12-07T08:05:12Z pid=999 127.0.0.1:61234 AssertionError: expected 2",
+            )
+            self.assertEqual(r2.returncode, 10)
+            self.assertEqual(json.loads(r2.stdout)["decision"], "STUCK_IDENTICAL_ERROR")
+
+            # Iter 3: previously passing test_a regresses -> exit 12
+            r3 = _py(
+                str(LOOP_GUARD), "record", "--state", str(ledger),
+                "--passed", "", "--failed", "test_a,test_b",
+                "--error-text", "AssertionError: test_a broke",
+            )
+            self.assertEqual(r3.returncode, 12)
+            self.assertEqual(json.loads(r3.stdout)["decision"], "REGRESSION_DETECTED")
+
+            # Tamper locked test file -> exit 13
+            tfile.write_text("def test_ok():\n    pass\n", encoding="utf-8")
+            r4 = _py(
+                str(LOOP_GUARD), "record", "--state", str(ledger),
+                "--passed", "test_a,test_b", "--failed", "",
+            )
+            self.assertEqual(r4.returncode, 13)
+            self.assertEqual(json.loads(r4.stdout)["decision"], "TEST_TAMPERING_DETECTED")
+
+    def test_ping_pong_oscillation_detected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ledger = pathlib.Path(td) / "osc.json"
+            _py(str(LOOP_GUARD), "init", "--state", str(ledger), "--max-iterations", "5")
+            _py(str(LOOP_GUARD), "record", "--state", str(ledger), "--failed", "err_A", "--error-text", "Err A")
+            _py(str(LOOP_GUARD), "record", "--state", str(ledger), "--failed", "err_B", "--error-text", "Err B")
+            r3 = _py(str(LOOP_GUARD), "record", "--state", str(ledger), "--failed", "err_A", "--error-text", "Err A")
+            self.assertEqual(r3.returncode, 11)
+            self.assertEqual(json.loads(r3.stdout)["decision"], "STUCK_OSCILLATION")
+
+
+class TestSandboxHarnessProbe(unittest.TestCase):
+    def test_free_port_and_wait_http_and_timeout_run(self) -> None:
+        rp = _py(str(HARNESS_PROBE), "free-port")
+        self.assertEqual(rp.returncode, 0)
+        port_info = json.loads(rp.stdout)
+        self.assertEqual(port_info["host"], "127.0.0.1")
+        self.assertGreater(port_info["port"], 0)
+
+        rb = _py(str(HARNESS_PROBE), "browser-flags", "--allow-webgl", "--container")
+        self.assertEqual(rb.returncode, 0)
+        bf = json.loads(rb.stdout)
+        self.assertIn("--headless=new", bf["flags"])
+        self.assertIn("--enable-webgl", bf["flags"])
+        self.assertIn("--no-sandbox", bf["flags"])
+
+        # Start quick local HTTP server on 127.0.0.1:0 and verify wait-http succeeds
+        class _Quiet(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, *_: object) -> None:
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), _Quiet)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            rw = _py(str(HARNESS_PROBE), "wait-http", "--url", f"http://127.0.0.1:{port}/", "--timeout", "5")
+            self.assertEqual(rw.returncode, 0, rw.stderr)
+            self.assertEqual(json.loads(rw.stdout)["http_status"], 200)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # Verify timeout kills sleeping child and exits 5
+        rt = _py(
+            str(HARNESS_PROBE), "run", "--timeout", "1", "--json", "--",
+            sys.executable, "-c", "import time; time.sleep(10)",
+        )
+        self.assertEqual(rt.returncode, 5)
+        self.assertEqual(json.loads(rt.stdout)["status"], "TIMEOUT")
+
+
+if __name__ == "__main__":
+    unittest.main()

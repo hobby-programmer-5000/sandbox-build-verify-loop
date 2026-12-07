@@ -1,26 +1,54 @@
 # sandbox-build-verify-loop
 
-> **Domain-agnostic AI agent skill for autonomous software building, RLAIF/RLVR self-critique, debugging, and bounded sandbox E2E verification.**
+> **Domain-agnostic, model-agnostic AI agent skill (v2.0.0) for autonomous software building, RLAIF/RLVR self-critique, multi-stack static/security gating, anti-regression loop control, and cross-platform offline sandbox E2E verification.**
 
-`sandbox-build-verify-loop` turns multi-turn manual debugging into a single bounded execution loop. Instead of waiting for human prompts to audit, fix, and test prototypes, an agent using this skill automatically cycles through implementation, RLAIF/RLVR critique, and local sandbox E2E verification (capped at 3–5 iterations) before handing off working software.
+`sandbox-build-verify-loop` turns multi-turn manual debugging into a disciplined, bounded execution loop. Built on the [Agent Skills open specification](https://agentskills.io/specification) with progressive disclosure (`SKILL.md` + on-demand `references/` + zero-dependency Python 3.10+ `scripts/`), it runs **100% standalone** with zero lock-in to any model or plugin.
 
-## Loop Architecture
+## What's New in v2.0.0
 
-1. **Scope & Stop Rules:** Fix measurable pass criteria, a hard iteration ceiling (default `5`), and no-progress detection.
-2. **Initial Build:** Implement modular, idempotent code with input validation and error boundaries.
-3. **RLAIF & RLVR Self-Critique:** Audit security, edge cases, performance bottlenecks, and bloat; enforce deterministic structural/numeric assertions.
-4. **Bounded Sandbox E2E Loop:** Execute syntax gates (`py_compile`, `node --check`) and local happy/failure-path E2E harnesses until 100% pass.
-5. **Verified Handoff:** Deliver verified artifacts and clearly separate offline-verified behavior from external live credentials.
+- **Multi-Stack & Inline-HTML Static Gate (`scripts/run_static_gates.py`):**
+  - Covers Python (in-memory `compile()` with **zero `__pycache__` pollution**), JS/ESM (`node --check`), **inline `<script>` (classic/module/JSON/importmap), `<style>`, and duplicate DOM IDs in `.html` files**, JSON, TOML, XML/SVG/`.csproj`, YAML, CSS, SQL, Dockerfile, Shell (`sh -n`), PowerShell parser, and delimiter checks for TS/Go/Rust/C/C++/C#/Java/Kotlin, plus optional `--external` auto-detection (`ruff`, `gofmt`, `clang/gcc`, `hadolint`).
+  - Built-in security & hygiene scanning: high-confidence secrets, Trojan Source bidirectional Unicode controls, unresolved git merge conflict markers, UTF-8 BOM, and CRLF shebang detection.
+  - Structured `--json` output and distinct exit codes (`0`=pass, `1`=syntax, `2`=structural, `3`=security, `4`=bad args, `5`=timeout/env).
+  - Keeps `scripts/check_syntax_gates.py` as a 100% backward-compatible wrapper.
+- **Deterministic Loop Controller & Anti-Reward-Hacking Guard (`scripts/loop_guard.py`):**
+  - Locks baseline test file SHA-256 hashes and assertion counts (`exit 13` on test tampering).
+  - Enforces monotonic pass-set protection (`exit 12` when a fix regresses a previously passing check).
+  - Normalizes volatile tokens (timestamps, PIDs, ephemeral ports, hex pointers) to detect identical repeating errors (`exit 10`), `A -> B -> A` ping-pong oscillation (`exit 11`), and hard iteration-cap exhaustion (`exit 14`).
+  - Adds an explicit 4-state Terminal Status Contract (`VERIFIED_PASS`, `PARTIAL_VERIFIED`, `BLOCKED_SPEC_CONFLICT`, `HALTED_LOOP_BUDGET`) to prevent coerced test-cheating.
+- **Cross-Platform Sandbox Probe (`scripts/sandbox_harness_probe.py`):**
+  - Ephemeral IPv4 `127.0.0.1:0` port allocation (eliminates `localhost` IPv6 `::1` mismatches), proxy-bypassing loopback HTTP polling (`NO_PROXY`), offline-isolated headless Chromium flags, PEP 540 UTF-8 mode, and full process-tree cleanup on timeout (`taskkill /T /F` on Windows, `os.killpg` on POSIX).
+- **Progressive Disclosure Reference Packs (`references/`):**
+  - Stack verification profiles, anti-reward-hacking & clean-room verification checklists, and Windows/Linux/macOS sandbox guidance loaded only when relevant.
+
+## Quick Verification
+
+```bash
+# Run multi-stack static, inline-HTML, and security gates
+python -X utf8 -B scripts/run_static_gates.py --json .
+
+# Run the bundled self-test suite
+python -X utf8 -B -m unittest discover -s tests -v
+```
 
 ## Repository Structure
 
 ```text
 sandbox-build-verify-loop/
-├── SKILL.md                     # Core agent skill specification
+├── SKILL.md                           # Core agent skill specification (v2.0.0)
 ├── scripts/
-│   └── check_syntax_gates.py    # Fast static & delimiter verification helper
-├── CONTRIBUTORS.md              # Human-AI role division
-├── LICENSE                      # MIT License
+│   ├── run_static_gates.py            # Multi-stack syntax, inline-HTML & security gate
+│   ├── check_syntax_gates.py          # Backward-compatible CLI/import wrapper
+│   ├── loop_guard.py                  # Ledger, anti-tamper, regression & oscillation guard
+│   └── sandbox_harness_probe.py       # IPv4 port, offline browser flags & tree-kill runner
+├── references/
+│   ├── stack-gates.md                 # Per-stack verification profiles
+│   ├── anti-reward-hacking.md         # Test immutability, 1-mutant & clean-room verifier guide
+│   └── cross-platform-sandbox.md      # Windows PowerShell, UTF-8, loopback & headless browser guide
+├── tests/
+│   └── test_gates.py                  # Unit & integration test suite for all bundled scripts
+├── CONTRIBUTORS.md                    # Human-AI role division
+├── LICENSE                            # MIT License
 └── README.md
 ```
 
@@ -28,8 +56,8 @@ sandbox-build-verify-loop/
 
 | Role | Contributor | Scope |
 | :--- | :--- | :--- |
-| **Project Owner & Loop Architect** | `@hobby-programmer-5000` | Loop architecture, domain-agnostic policy, stop-rule governance, final review |
-| **AI Co-Author & Verification Engineer** | **Gemini** (`@gemini-code-assist-user`) | `SKILL.md` authoring, RLAIF/RLVR verification gates, helper script & docs |
+| **Project Owner & Loop Architect** | `@hobby-programmer-5000` | Loop architecture, domain-agnostic & model-agnostic policy, stop-rule governance, final review |
+| **AI Co-Author & Verification Engineer** | **Gemini** (`@gemini-code-assist-user`) | `SKILL.md` v2 specification, deterministic gate/guard/probe scripts, reference packs, test suite & docs |
 
 ## License
 
