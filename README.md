@@ -27,6 +27,16 @@
 - **Progressive Disclosure Reference Packs (`references/`):**
   - Stack verification profiles, anti-reward-hacking & clean-room verification checklists, and Windows/Linux/macOS sandbox guidance loaded only when relevant.
 
+## Installation (Agent Skills Open Standard)
+
+Clone or copy this folder into any [Agent Skills](https://agentskills.io/specification)-compatible workspace or global skills directory (such as `.agents/skills/sandbox-build-verify-loop/` for project-level use, or your agent's global skills/plugins directory):
+
+```bash
+git clone https://github.com/hobby-programmer-5000/sandbox-build-verify-loop.git .agents/skills/sandbox-build-verify-loop
+```
+
+All bundled gate, loop-guard, mutant-smoke, and sandbox-probe scripts run on **Python 3.10+ standard library only** (`pip install` is not required). Optional ecosystem tools (`node`, `tsc`, `ruff`, `go`, `cargo`, `dotnet`, `clang`/`gcc`, `hadolint`) are auto-detected when installed.
+
 ## Quick Verification
 
 ```bash
