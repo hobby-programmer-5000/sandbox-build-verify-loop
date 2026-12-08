@@ -54,43 +54,110 @@ BINOP_SWAPS: dict[type[ast.operator], type[ast.operator]] = {
 }
 
 
-def _collect_mutation_sites(tree: ast.AST) -> list[dict[str, Any]]:
+def _is_main_guard(node: ast.AST) -> bool:
+    if not isinstance(node, ast.If):
+        return False
+    test = node.test
+    if isinstance(test, ast.Compare) and isinstance(test.left, ast.Name) and test.left.id == "__name__":
+        if len(test.comparators) == 1 and isinstance(test.comparators[0], ast.Constant) and test.comparators[0].value == "__main__":
+            return True
+    return False
+
+
+def _is_type_checking_guard(node: ast.AST) -> bool:
+    if not isinstance(node, ast.If):
+        return False
+    t = node.test
+    if isinstance(t, ast.Name) and t.id == "TYPE_CHECKING":
+        return True
+    if isinstance(t, ast.Attribute) and t.attr == "TYPE_CHECKING":
+        return True
+    return False
+
+
+def _collect_mutation_sites(tree: ast.AST) -> tuple[list[dict[str, Any]], int]:
+    """Collect AST mutation sites, filtering dead/equivalent guards (__main__, TYPE_CHECKING, CLI default bools)."""
     sites: list[dict[str, Any]] = []
+    filtered = 0
     idx = 0
-    for node in ast.walk(tree):
+
+    def visit(node: ast.AST, in_func: bool) -> None:
+        nonlocal idx, filtered
+        if _is_main_guard(node) or _is_type_checking_guard(node):
+            filtered += 1
+            return
+        # Skip CLI parser default=True/False keyword args (high equivalent/dead-mutant rate)
+        if isinstance(node, ast.keyword) and node.arg in {"default", "required", "exist_ok", "check"}:
+            if isinstance(node.value, ast.Constant) and isinstance(node.value.value, bool):
+                filtered += 1
+                return
         lno = getattr(node, "lineno", 0)
         if isinstance(node, ast.Compare) and len(node.ops) == 1 and type(node.ops[0]) in CMP_SWAPS:
-            sites.append({"id": idx, "kind": "cmp", "line": lno, "from": type(node.ops[0]).__name__, "to": CMP_SWAPS[type(node.ops[0])].__name__})
+            sites.append({"id": idx, "kind": "cmp", "line": lno, "in_func": in_func, "from": type(node.ops[0]).__name__, "to": CMP_SWAPS[type(node.ops[0])].__name__})
             idx += 1
         elif isinstance(node, ast.Constant) and isinstance(node.value, bool):
-            sites.append({"id": idx, "kind": "bool", "line": lno, "from": str(node.value), "to": str(not node.value)})
+            sites.append({"id": idx, "kind": "bool", "line": lno, "in_func": in_func, "from": str(node.value), "to": str(not node.value)})
             idx += 1
         elif isinstance(node, ast.BinOp) and type(node.op) in BINOP_SWAPS:
-            sites.append({"id": idx, "kind": "binop", "line": lno, "from": type(node.op).__name__, "to": BINOP_SWAPS[type(node.op)].__name__})
+            sites.append({"id": idx, "kind": "binop", "line": lno, "in_func": in_func, "from": type(node.op).__name__, "to": BINOP_SWAPS[type(node.op)].__name__})
             idx += 1
-    return sites
+
+        next_in_func = in_func or isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        for child in ast.iter_child_nodes(node):
+            visit(child, next_in_func)
+
+    visit(tree, False)
+    return sites, filtered
 
 
 def _apply_mutation(tree: ast.AST, target_id: int) -> ast.AST:
     cloned = copy.deepcopy(tree)
     idx = 0
-    for node in ast.walk(cloned):
+    done = False
+
+    def visit(node: ast.AST) -> None:
+        nonlocal idx, done
+        if done or _is_main_guard(node) or _is_type_checking_guard(node):
+            return
+        if isinstance(node, ast.keyword) and node.arg in {"default", "required", "exist_ok", "check"}:
+            if isinstance(node.value, ast.Constant) and isinstance(node.value.value, bool):
+                return
         if isinstance(node, ast.Compare) and len(node.ops) == 1 and type(node.ops[0]) in CMP_SWAPS:
             if idx == target_id:
                 node.ops[0] = CMP_SWAPS[type(node.ops[0])]()
-                return cloned
+                done = True
+                return
             idx += 1
         elif isinstance(node, ast.Constant) and isinstance(node.value, bool):
             if idx == target_id:
                 node.value = not node.value
-                return cloned
+                done = True
+                return
             idx += 1
         elif isinstance(node, ast.BinOp) and type(node.op) in BINOP_SWAPS:
             if idx == target_id:
                 node.op = BINOP_SWAPS[type(node.op)]()
-                return cloned
+                done = True
+                return
             idx += 1
+        for child in ast.iter_child_nodes(node):
+            visit(child)
+
+    visit(cloned)
     return cloned
+
+
+def _select_distributed_sites(sites: list[dict[str, Any]], max_mutants: int) -> list[dict[str, Any]]:
+    """Prioritize executable function bodies and spread selections evenly across the file."""
+    func_sites = [s for s in sites if s.get("in_func")]
+    pool = func_sites if func_sites else sites
+    if len(pool) <= max_mutants:
+        return pool
+    if max_mutants <= 1:
+        return pool[:1]
+    step = (len(pool) - 1) / (max_mutants - 1)
+    chosen_idxs = sorted({round(i * step) for i in range(max_mutants)})
+    return [pool[i] for i in chosen_idxs]
 
 
 def _kill_tree(pid: int) -> None:
@@ -152,7 +219,7 @@ def run_mutant_smoke(
 
     src_text = src_abs.read_text(encoding="utf-8")
     tree = ast.parse(src_text, filename=str(src_abs))
-    sites = _collect_mutation_sites(tree)
+    sites, filtered_dead = _collect_mutation_sites(tree)
     if not sites:
         return {"status": "ERROR", "exit_code": 4, "message": f"No mutable operators found in {source_rel}"}
 
@@ -171,7 +238,7 @@ def run_mutant_smoke(
             }
 
         sandbox_src = sandbox / source_rel
-        selected = sites[:max_mutants]
+        selected = _select_distributed_sites(sites, max_mutants)
         results: list[dict[str, Any]] = []
         killed = 0
 
@@ -196,6 +263,7 @@ def run_mutant_smoke(
         "source": source_rel.as_posix(),
         "mutants_tested": tested,
         "mutants_killed": killed,
+        "filtered_dead_or_equiv": filtered_dead,
         "kill_rate_pct": kill_rate,
         "min_killed_required": min_killed,
         "results": results,
@@ -226,6 +294,12 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"status": "ERROR", "exit_code": 4, "message": f"Root not found: {root}"}) if args.json else f"[FAIL] Root not found: {root}", file=sys.stderr)
         return 4
     cmd = shlex.split(args.test_cmd, posix=(os.name != "nt"))
+    if os.name == "nt":
+        # On Windows posix=False preserves outer quotes around paths with spaces; strip matching pairs
+        cmd = [
+            tok[1:-1] if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'") else tok
+            for tok in cmd
+        ]
     # Normalize `python` token to current interpreter for cross-platform reliability
     if cmd and cmd[0] in {"python", "python3"}:
         cmd[0] = sys.executable

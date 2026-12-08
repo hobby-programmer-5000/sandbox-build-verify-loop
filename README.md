@@ -1,10 +1,16 @@
 # sandbox-build-verify-loop
 
-> **Domain-agnostic, model-agnostic AI agent skill (v2.1.0) for autonomous software building, RLAIF/RLVR self-critique, multi-stack static/AST-security gating, anti-regression & 1-mutant loop control, and cross-platform offline sandbox E2E verification.**
+> **Domain-agnostic, model-agnostic AI agent skill (v2.2.0) for autonomous software building, RLAIF/RLVR self-critique, multi-stack static/AST-security gating, anti-regression & 1-mutant loop control (G1/G2/G3/G5/G9 literature guards), and cross-platform offline sandbox E2E verification.**
 
 `sandbox-build-verify-loop` turns multi-turn manual debugging into a disciplined, bounded execution loop. Built on the [Agent Skills open specification](https://agentskills.io/specification) with progressive disclosure (`SKILL.md` + on-demand `references/` + zero-dependency Python 3.10+ `scripts/`), it runs **100% standalone** with zero lock-in to any model or plugin.
 
-## What's New in v2.1.0
+## What's New in v2.2.0
+
+- **2023–2026 Literature Frontiers (`references/literature_frontiers_2026.md`):** Verbatim-verified synthesis of 60 `cs.SE`/`cs.CL`/`cs.CR` arXiv papers establishing 12 guardrails (`G1–G12`) covering APR convergence, diff-scope cliffs (`>=3` files / `>100` LOC / `>=7` hard cliff), reward hacking, equivalent-mutant filtering, and static-vs-dynamic security verification.
+- **Anti-Reward-Hacking & Divergence Loop Controller (`scripts/loop_guard.py`):** Fixes baseline-poisoning bug when tampering is detected under `--allow-test-update`; locks root test runner configs (`conftest.py`, `pytest.ini`, `pyproject.toml`); detects AST `AlwaysEqual` and `sys.exit(0)` bypasses (`G3`); adds `behavioral_signature` tracking (`G1`), `--diff-files`/`--diff-loc`/`--enforce-diff-cap` (`exit 15`, `G2`), and `--holdout-passed`/`--holdout-failed` `PROXY_TRUTH_DIVERGENCE` (`exit 16`, `G9`).
+- **Equivalent-Filtered Mutant Smoke & Faster Multi-Stack Gates (`scripts/mutant_smoke.py`, `scripts/run_static_gates.py`, `scripts/sandbox_harness_probe.py`):** Filters `__main__`/`TYPE_CHECKING`/CLI `default=` dead/equivalent mutants and spreads mutations across function bodies (`G5`); fixes Windows `shlex.split` quote handling and Rust lifetime (`'a`) delimiter false positives; expands AST sinks (`os.system`, `os.popen`, `marshal.loads`, aliased `from subprocess import run`); caches `shutil.which` for ~`1.59x` faster static scans.
+
+## Highlights from v2.1.0
 
 - **AST Dangerous-Sink, High-Entropy Secret & Project Build Checks (`scripts/run_static_gates.py`):** Detects Python `eval`/`exec`/`pickle.loads`/`shell=True`/unsafe `yaml.load` via AST, flags high-entropy credential assignments (`--strict-security`), and adds `--project-check` to auto-run `tsc --noEmit`, `cargo check`, `go vet`, and `dotnet build --no-restore` when manifests exist.
 - **AST Test-Weakening Guard (`scripts/loop_guard.py`):** Catches newly injected `assert True`, constant-only assertions, `except: pass`, and `@skip`/`@xfail` weakeners even when `--allow-test-update` is enabled.
@@ -51,17 +57,18 @@ python -X utf8 -B -m unittest discover -s tests -v
 
 ```text
 sandbox-build-verify-loop/
-├── SKILL.md                           # Core agent skill specification (v2.1.0)
+├── SKILL.md                           # Core agent skill specification (v2.2.0)
 ├── scripts/
 │   ├── run_static_gates.py            # Multi-stack syntax, inline-HTML, AST-security & --project-check gate
 │   ├── check_syntax_gates.py          # Backward-compatible CLI/import wrapper
-│   ├── loop_guard.py                  # Ledger, SHA-256/AST anti-tamper, regression & oscillation guard
-│   ├── mutant_smoke.py                # Isolated temp-sandbox 1-mutant test sensitivity verifier
+│   ├── loop_guard.py                  # Ledger, SHA-256/AST anti-tamper (G1/G2/G3/G9), regression & oscillation guard
+│   ├── mutant_smoke.py                # Isolated temp-sandbox equivalent-filtered 1-mutant verifier (G5)
 │   └── sandbox_harness_probe.py       # IPv4 port, offline browser flags & tree-kill runner
 ├── references/
 │   ├── stack-gates.md                 # Per-stack verification profiles
 │   ├── anti-reward-hacking.md         # Test immutability, 1-mutant & clean-room verifier guide
-│   └── cross-platform-sandbox.md      # Windows PowerShell, UTF-8, loopback & headless browser guide
+│   ├── cross-platform-sandbox.md      # Windows PowerShell, UTF-8, loopback & headless browser guide
+│   └── literature_frontiers_2026.md   # Verbatim-verified 2023-2026 arXiv cross-analysis (60 cs.SE/CL/CR papers)
 ├── tests/
 │   └── test_gates.py                  # Unit & integration test suite for all bundled scripts
 ├── CONTRIBUTORS.md                    # Human-AI role division

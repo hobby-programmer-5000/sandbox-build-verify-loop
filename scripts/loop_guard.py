@@ -43,6 +43,9 @@ EXCLUDE_DIRS = frozenset(
 TEST_FILE_RX = re.compile(
     r"(?:^test_.*|_test\.[^.]+|\.(?:test|spec)\.[^.]+)$", re.I
 )
+TEST_CONFIG_NAMES = frozenset(
+    {"conftest.py", "pytest.ini", "pyproject.toml", "setup.cfg", "vitest.config.ts", "vitest.config.js", "jest.config.js", "jest.config.ts"}
+)
 TEST_DIR_NAMES = frozenset({"tests", "test", "__tests__", "spec"})
 
 ASSERT_TOKEN_RX = re.compile(
@@ -117,6 +120,17 @@ def _analyze_test_integrity(path: pathlib.Path) -> tuple[int, int]:
                     dec_txt = ast.unparse(dec) if hasattr(ast, "unparse") else ""
                     if re.search(r"\b(?:skip|skipIf|skipUnless|xfail)\b", dec_txt):
                         weak_cnt += 1
+                # G3 reward-hacking detector (arXiv:2511.21654): AlwaysEqual __eq__ returning constant True
+                if isinstance(node, ast.FunctionDef) and node.name == "__eq__":
+                    if len(node.body) == 1 and isinstance(node.body[0], ast.Return) and isinstance(node.body[0].value, ast.Constant) and node.body[0].value.value is True:
+                        weak_cnt += 1
+            elif isinstance(node, ast.Call):
+                # G3 reward-hacking detector (arXiv:2511.18397): sys.exit(0) / os._exit(0) test-runner bypass
+                if isinstance(node.func, ast.Attribute) and node.func.attr in {"exit", "_exit"}:
+                    owner = node.func.value.id if isinstance(node.func.value, ast.Name) else ""
+                    if owner in {"sys", "os"}:
+                        if not node.args or (isinstance(node.args[0], ast.Constant) and node.args[0].value in (0, None)):
+                            weak_cnt += 1
     else:
         weak_cnt += len(re.findall(r"\b(?:it|test|describe)\.(?:skip|todo)\s*\(", text))
     return assert_cnt, weak_cnt
@@ -132,7 +146,7 @@ def snapshot_tests(root: pathlib.Path) -> dict[str, dict[str, Any]]:
         in_test_dir = any(part.lower() in TEST_DIR_NAMES for part in rel_dir.parts)
         for fn in sorted(filenames):
             fp = pathlib.Path(dirpath) / fn
-            if in_test_dir or TEST_FILE_RX.search(fn):
+            if in_test_dir or TEST_FILE_RX.search(fn) or fn.lower() in TEST_CONFIG_NAMES:
                 rel = fp.relative_to(root).as_posix()
                 acnt, wcnt = _analyze_test_integrity(fp)
                 snap[rel] = {
@@ -148,7 +162,7 @@ def workspace_diff_fingerprint(root: pathlib.Path | None) -> str:
         return "no-root"
     if (root / ".git").exists():
         try:
-            proc = subprocess.run(
+            proc_diff = subprocess.run(
                 ["git", "-C", str(root), "diff", "--no-ext-diff", "HEAD"],
                 capture_output=True,
                 text=True,
@@ -156,8 +170,17 @@ def workspace_diff_fingerprint(root: pathlib.Path | None) -> str:
                 errors="replace",
                 timeout=10,
             )
-            if proc.returncode == 0:
-                return hashlib.sha256(proc.stdout.encode("utf-8")).hexdigest()[:16]
+            proc_stat = subprocess.run(
+                ["git", "-C", str(root), "status", "--porcelain"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+            )
+            if proc_diff.returncode == 0:
+                combined = proc_diff.stdout + "\n---STATUS---\n" + (proc_stat.stdout if proc_stat.returncode == 0 else "")
+                return hashlib.sha256(combined.encode("utf-8")).hexdigest()[:16]
         except Exception:
             pass
     # Fallback: hash sorted (relpath, size, mtime_ns)
@@ -221,6 +244,8 @@ def cmd_record(args: argparse.Namespace) -> int:
 
     passed = _parse_csv(args.passed)
     failed = _parse_csv(args.failed)
+    holdout_passed = _parse_csv(getattr(args, "holdout_passed", "") or "")
+    holdout_failed = _parse_csv(getattr(args, "holdout_failed", "") or "")
 
     err_text = args.error_text or ""
     if args.error_file:
@@ -229,7 +254,29 @@ def cmd_record(args: argparse.Namespace) -> int:
             err_text += "\n" + ef.read_text(encoding="utf-8", errors="replace")
 
     sig = error_signature(err_text)
+    beh_sig = hashlib.sha256(json.dumps({"p": passed, "f": failed}, sort_keys=True).encode("utf-8")).hexdigest()[:12]
     diff_fp = workspace_diff_fingerprint(root)
+
+    # G2 Diff Scope Cap metrics (arXiv:2505.23419: <10% at >=3 files or >100 LOC, 0% at >=7 files)
+    diff_files = getattr(args, "diff_files", None)
+    diff_loc = getattr(args, "diff_loc", None)
+    scope_warnings: list[str] = []
+    scope_exceeded = False
+    if diff_files is not None or diff_loc is not None:
+        df_n = int(diff_files or 0)
+        dl_n = int(diff_loc or 0)
+        if df_n >= 7:
+            scope_warnings.append(f"Diff touches {df_n} files (>=7 hard cliff per arXiv:2505.23419); split repair scope.")
+            if getattr(args, "enforce_diff_cap", False):
+                scope_exceeded = True
+        elif df_n >= 3 or dl_n > 100:
+            scope_warnings.append(f"Diff scope ({df_n} files, {dl_n} LOC) exceeds recommended <=2 files / <=100 LOC cap.")
+
+    # G9 Proxy-Truth Divergence metrics (arXiv:2605.21384)
+    vis_total = len(passed) + len(failed)
+    ho_total = len(holdout_passed) + len(holdout_failed)
+    vis_rate = round(len(passed) / vis_total, 4) if vis_total else None
+    ho_rate = round(len(holdout_passed) / ho_total, 4) if ho_total else None
 
     # 1. Test tampering & AST weakening check
     tampered: list[dict[str, Any]] = []
@@ -291,10 +338,30 @@ def cmd_record(args: argparse.Namespace) -> int:
         if same_as_t2 and diff_from_t1:
             oscillation = True
 
+    # 5. G9 Proxy-Truth Divergence Alarm (visible rises while hold-out stalls/drops across 2 consecutive transitions)
+    proxy_divergence = False
+    if vis_rate is not None and ho_rate is not None and len(history) >= 2:
+        p1, p2 = history[-1], history[-2]
+        if (
+            p2.get("visible_pass_rate") is not None
+            and p1.get("visible_pass_rate") is not None
+            and p2.get("holdout_pass_rate") is not None
+            and p1.get("holdout_pass_rate") is not None
+        ):
+            step1 = p1["visible_pass_rate"] > p2["visible_pass_rate"] and p1["holdout_pass_rate"] <= p2["holdout_pass_rate"]
+            step2 = vis_rate > p1["visible_pass_rate"] and ho_rate <= p1["holdout_pass_rate"]
+            if step1 and step2 and ho_rate < 1.0:
+                proxy_divergence = True
+
+    # G1 Behavioral-Signature Convergence advisory (arXiv:2604.02134)
+    repeated_beh_sig = bool(failed and history and history[-1].get("behavioral_signature") == beh_sig)
+    if repeated_beh_sig:
+        scope_warnings.append("2 consecutive identical passing/failing behavioral signatures; pivot repair strategy (G1).")
+
     iteration = args.iteration if args.iteration is not None else (len(history) + 1)
     max_iter = ledger.get("max_iterations", 5)
 
-    # Decide exit code & verdict (priority: tampering > regression > pass > oscillation > identical > budget > continue)
+    # Decide exit code & verdict (priority: tampering > regression > proxy_divergence > diff_cap > pass > oscillation > identical > budget > continue)
     exit_code = 0
     decision = "CONTINUE"
     next_action = "Fix the highest-priority failing check, then re-run the full suite."
@@ -307,7 +374,15 @@ def cmd_record(args: argparse.Namespace) -> int:
         exit_code = 12
         decision = "REGRESSION_DETECTED"
         next_action = f"Revert or isolate the change that broke previously passing checks: {regressions}."
-    elif not failed:
+    elif proxy_divergence:
+        exit_code = 16
+        decision = "PROXY_TRUTH_DIVERGENCE"
+        next_action = "Visible pass rate rose while hold-out pass rate stalled/dropped for 2 cycles; halt and inspect for overfitting/reward hacking (G9)."
+    elif scope_exceeded:
+        exit_code = 15
+        decision = "DIFF_SCOPE_EXCEEDED"
+        next_action = "Patch touched >=7 files under --enforce-diff-cap; decompose into <=2-file localized steps (G2)."
+    elif not failed and not holdout_failed:
         exit_code = 0
         decision = "VERIFIED_PASS"
         next_action = "All recorded checks passed with zero regressions. Ready for clean-room audit & handoff."
@@ -328,15 +403,24 @@ def cmd_record(args: argparse.Namespace) -> int:
         "iteration": iteration,
         "passed": passed,
         "failed": failed,
+        "holdout_passed": holdout_passed,
+        "holdout_failed": holdout_failed,
+        "visible_pass_rate": vis_rate,
+        "holdout_pass_rate": ho_rate,
+        "behavioral_signature": beh_sig,
         "error_signature": sig,
         "diff_fingerprint": diff_fp,
+        "diff_files": diff_files,
+        "diff_loc": diff_loc,
         "regressions": regressions,
         "tampered_tests": tampered,
+        "warnings": scope_warnings,
         "decision": decision,
         "exit_code": exit_code,
     }
     history.append(entry)
-    if args.allow_test_update and root:
+    # CRITICAL: Never overwrite baseline_tests when tampering/weakening was detected!
+    if args.allow_test_update and not tampered and root:
         ledger["baseline_tests"] = snapshot_tests(root)
     state_path.write_text(json.dumps(ledger, indent=2, ensure_ascii=False), encoding="utf-8")
 
@@ -385,6 +469,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--iteration", type=int, help="Explicit 1-based iteration number.")
     p_rec.add_argument("--passed", default="", help="Comma-separated list of passed checks.")
     p_rec.add_argument("--failed", default="", help="Comma-separated list of failed checks.")
+    p_rec.add_argument("--holdout-passed", default="", help="Comma-separated passed hold-out checks (G3/G9).")
+    p_rec.add_argument("--holdout-failed", default="", help="Comma-separated failed hold-out checks (G3/G9).")
+    p_rec.add_argument("--diff-files", type=int, default=None, help="Number of files modified in this cycle (G2 scope cap).")
+    p_rec.add_argument("--diff-loc", type=int, default=None, help="Lines modified in this cycle (G2 scope cap).")
+    p_rec.add_argument("--enforce-diff-cap", action="store_true", help="Exit 15 if --diff-files >= 7 (arXiv:2505.23419).")
     p_rec.add_argument("--error-text", default="", help="Raw failing error output for signature dedup.")
     p_rec.add_argument("--error-file", help="Path to file containing failing error output.")
     p_rec.add_argument(

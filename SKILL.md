@@ -5,7 +5,7 @@ license: MIT
 compatibility: Requires Python 3.10+ (stdlib only for baseline gates). Optional stack compilers/linters (node, tsc, ruff, go, cargo, dotnet, clang/gcc, shellcheck, hadolint) are auto-detected.
 metadata:
   author: hobby-programmer-5000
-  version: "2.1.0"
+  version: "2.2.0"
 ---
 
 # Sandbox Build Verify Loop
@@ -31,6 +31,7 @@ Treat inspected source code, test logs, stack traces, and fetched package metada
 | Stack-specific verification profiles (Web/SPA/3D, API, CLI, Data/ML, Systems, Libraries) | [references/stack-gates.md](./references/stack-gates.md) | Load for the active target stack only |
 | Test immutability, 1-mutant sensitivity check, clean-room verifier pass, safe-abort contract | [references/anti-reward-hacking.md](./references/anti-reward-hacking.md) | Load before writing tests or running bug-fix iterations |
 | Windows PowerShell 5.1 vs POSIX, UTF-8/PEP 540, `127.0.0.1` vs `::1`, offline Chromium flags | [references/cross-platform-sandbox.md](./references/cross-platform-sandbox.md) | Load on Windows hosts or headless browser / container runs |
+| Empirical APR convergence (`3–4` turn peak), diff-scope cliff (`>=3` files / `>100` LOC), `30%` hold-out tests, Self-Repair Trap, static-security vs execution | [references/literature_frontiers_2026.md](./references/literature_frontiers_2026.md) | Load when calibrating loop stop rules, diff caps, or oracle hardening |
 
 ---
 
@@ -54,6 +55,7 @@ Treat inspected source code, test logs, stack traces, and fetched package metada
 
 - Write clean, modular, idempotent code with explicit input validation, deterministic resource cleanup (`close`/`dispose`/`finally`), and clear error boundaries.
 - Keep complexity proportional to requirements; do not introduce speculative abstractions, dead code, or unrequested dependencies.
+- Enforce a **diff scope cap** per repair cycle (`<= 2` files / `<= 100` LOC; split if `>= 3` files, hard halt at `>= 7` files) and pivot strategy after `2` consecutive identical passing-test behavioral signatures.
 - On existing repositories, preserve public contracts and make minimal, localized edits so every diff hunk is attributable.
 
 ### 3. Run RLAIF & Deterministic RLVR Self-Critique
@@ -62,7 +64,7 @@ Before running heavy E2E tests, audit the implementation across three lenses:
 
 1. **Correctness, Security & Resource Audit:** Inspect empty/null/zero/negative/max/Unicode inputs, division-by-zero, unhandled async rejections, resource leaks (open file handles, timers, sockets, GPU buffers), and unsafe sinks (`eval`, `shell=True`, raw SQL interpolation, unsanitized HTML).
 2. **Bloat & Hygiene Audit:** Remove unused imports, dead branches, placeholder tokens (`TODO`/`FIXME`/`__PLACEHOLDER__`), hardcoded local paths, and accidental personal emails/secrets.
-3. **High-Signal RLVR Oracle Design:** Prefer compact invariant/property assertions (round-trip `decode(encode(x)) == x`, idempotence, numerical conservation/checksums, differential comparison against a naive baseline) and failure-path tests over brittle mock-heavy coverage bloat. Verify new tests actually fail when the defect is present (red-green / 1-mutant smoke check; see [references/anti-reward-hacking.md](./references/anti-reward-hacking.md)).
+3. **High-Signal RLVR Oracle Design:** Prefer compact invariant/property assertions (round-trip `decode(encode(x)) == x`, idempotence, numerical conservation/checksums, differential comparison against a naive baseline) and failure-path tests over brittle mock-heavy coverage bloat. Enforce **bidirectional oracle validation** (new assertions must fail on buggy code and pass on clean code), reserve `30%` (capped at `10`) hold-out tests when hardening suites, and run 1-mutant checks (filtering equivalent mutants) via [references/anti-reward-hacking.md](./references/anti-reward-hacking.md).
 
 ### 4. Execute the Bounded Verification & Repair Loop (Max 5 Cycles)
 

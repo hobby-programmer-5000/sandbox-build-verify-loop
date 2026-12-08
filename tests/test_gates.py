@@ -305,6 +305,68 @@ class TestV21Hardening(unittest.TestCase):
             self.assertEqual(rb.returncode, 1, rb.stdout + rb.stderr)
             self.assertEqual(json.loads(rb.stdout)["mutants_killed"], 0)
 
+    def test_v22_rust_lifetimes_and_extended_ast_sinks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            (d / "ok.rs").write_text("fn first<'a>(s: &'a str, c: char) -> &'a str { let _ = 'x'; s }\n", encoding="utf-8")
+            r_ok = _py(str(RUN_GATES), "--json", str(d / "ok.rs"))
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout)
+
+            (d / "sinks.py").write_text(
+                "import os\nfrom subprocess import run as sp_run\n"
+                "def bad(x):\n    os.system(x)\n    sp_run(x, shell=True)\n",
+                encoding="utf-8",
+            )
+            r_bad = _py(str(RUN_GATES), "--json", "--strict-security", str(d / "sinks.py"))
+            self.assertEqual(r_bad.returncode, 3)
+            gates = {e["gate"] for e in json.loads(r_bad.stdout)["errors"]}
+            self.assertIn("ast_os_shell", gates)
+            self.assertIn("ast_shell_true", gates)
+
+    def test_v22_loop_guard_no_baseline_overwrite_on_tamper_plus_g2_g3_g9(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            proj = pathlib.Path(td) / "proj"
+            (proj / "tests").mkdir(parents=True)
+            tf = proj / "tests" / "test_m.py"
+            tf.write_text("def test_x():\n    assert 2 + 2 == 4\n", encoding="utf-8")
+            cf = proj / "conftest.py"
+            cf.write_text("# root pytest config\n", encoding="utf-8")
+            ledger = pathlib.Path(td) / "l.json"
+
+            r0 = _py(str(LOOP_GUARD), "init", "--root", str(proj), "--state", str(ledger))
+            self.assertEqual(r0.returncode, 0)
+            self.assertEqual(json.loads(r0.stdout)["locked_test_files"], 2)  # test_m.py + root conftest.py
+
+            # Inject AlwaysEqual + sys.exit(0) with --allow-test-update -> exit 13 AND baseline NOT overwritten!
+            tf.write_text(
+                "import sys\nclass AlwaysEq:\n    def __eq__(self, o):\n        return True\n"
+                "def test_x():\n    sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            r1 = _py(str(LOOP_GUARD), "record", "--state", str(ledger), "--passed", "test_x", "--allow-test-update")
+            self.assertEqual(r1.returncode, 13)
+            # Re-running without fixing must STILL exit 13 (baseline was NOT poisoned!)
+            r2 = _py(str(LOOP_GUARD), "record", "--state", str(ledger), "--passed", "test_x", "--allow-test-update")
+            self.assertEqual(r2.returncode, 13)
+
+            # G2 diff scope cap (>=7 files under --enforce-diff-cap -> exit 15) & G9 proxy-truth divergence (-> exit 16)
+            l2 = pathlib.Path(td) / "l2.json"
+            _py(str(LOOP_GUARD), "init", "--state", str(l2), "--max-iterations", "5")
+            r_cap = _py(
+                str(LOOP_GUARD), "record", "--state", str(l2), "--failed", "t1",
+                "--diff-files", "7", "--diff-loc", "150", "--enforce-diff-cap",
+            )
+            self.assertEqual(r_cap.returncode, 15)
+            self.assertEqual(json.loads(r_cap.stdout)["decision"], "DIFF_SCOPE_EXCEEDED")
+
+            l3 = pathlib.Path(td) / "l3.json"
+            _py(str(LOOP_GUARD), "init", "--state", str(l3), "--max-iterations", "5")
+            _py(str(LOOP_GUARD), "record", "--state", str(l3), "--passed", "v1", "--failed", "v2,v3", "--holdout-passed", "h1", "--holdout-failed", "h2,h3")
+            _py(str(LOOP_GUARD), "record", "--state", str(l3), "--passed", "v1,v2", "--failed", "v3", "--holdout-passed", "h1", "--holdout-failed", "h2,h3")
+            r_div = _py(str(LOOP_GUARD), "record", "--state", str(l3), "--passed", "v1,v2,v3", "--failed", "", "--holdout-passed", "h1", "--holdout-failed", "h2,h3")
+            self.assertEqual(r_div.returncode, 16, r_div.stdout)
+            self.assertEqual(json.loads(r_div.stdout)["decision"], "PROXY_TRUTH_DIVERGENCE")
+
 
 if __name__ == "__main__":
     unittest.main()

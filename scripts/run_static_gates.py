@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import functools
 import html.parser
 import json
 import math
@@ -135,6 +136,11 @@ TEXT_SUFFIXES = frozenset(
 )
 
 
+@functools.lru_cache(maxsize=32)
+def _which_cached(name: str) -> str | None:
+    return shutil.which(name)
+
+
 def _clean_env() -> dict[str, str]:
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
@@ -159,11 +165,12 @@ def _run_tool(cmd: list[str], timeout: int) -> tuple[int, str, str]:
         return 124, "", f"Command timed out after {timeout}s: {' '.join(cmd)}"
 
 
-def _check_balanced_delimiters(text: str, *, allow_angle: bool = False) -> str | None:
-    """Fast lexer-aware brace/bracket/paren balance checker ignoring strings & // /* */ comments."""
+def _check_balanced_delimiters(text: str, *, allow_angle: bool = False, lang: str = "") -> str | None:
+    """Fast lexer-aware brace/bracket/paren balance checker ignoring strings, Rust lifetimes & // /* */ comments."""
     stack: list[tuple[str, int]] = []
     pairs = {")": "(", "]": "[", "}": "{"}
     openers = set(pairs.values())
+    is_rust = lang == "rust"
     i = 0
     n = len(text)
     line = 1
@@ -186,6 +193,25 @@ def _check_balanced_delimiters(text: str, *, allow_angle: bool = False) -> str |
             line += text.count("\n", i, end + 2)
             i = end + 2
             continue
+        # Rust lifetimes ('a, 'static, '_) vs char literals ('x', '\n', '\x7f')
+        if is_rust and ch == "'":
+            if i + 2 < n and text[i + 1] == "\\":
+                # Escaped char literal like '\n' or '\u{...}'
+                end_q = text.find("'", i + 2)
+                nl = text.find("\n", i + 2)
+                if end_q != -1 and (nl == -1 or end_q < nl):
+                    i = end_q + 1
+                    continue
+            elif i + 2 < n and text[i + 2] == "'":
+                # Single-char literal like 'x'
+                i += 3
+                continue
+            else:
+                # Lifetime identifier like 'a or 'static -> consume identifier only
+                i += 1
+                while i < n and (text[i].isalnum() or text[i] == "_"):
+                    i += 1
+                continue
         # Quoted strings (' " `)
         if ch in ('"', "'", "`"):
             quote = ch
@@ -325,6 +351,14 @@ def _scan_python_ast_sinks(pstr: str, tree: ast.AST, lines: list[str], strict: b
     warns: list[dict[str, Any]] = []
     bucket = errs if strict else warns
 
+    # Track direct imports from subprocess (e.g. `from subprocess import run as sp_run`)
+    subprocess_aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "subprocess":
+            for alias in node.names:
+                if alias.name in {"run", "Popen", "call", "check_call", "check_output"}:
+                    subprocess_aliases.add(alias.asname or alias.name)
+
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
@@ -340,7 +374,9 @@ def _scan_python_ast_sinks(pstr: str, tree: ast.AST, lines: list[str], strict: b
 
         if func_name in {"eval", "exec"}:
             bucket.append({"file": pstr, "category": "security", "gate": f"ast_{func_name}", "message": f"Line {lno}: dangerous dynamic execution call '{func_name}()'"})
-        elif func_name in {"pickle.loads", "pickle.load"}:
+        elif func_name in {"os.system", "os.popen"}:
+            bucket.append({"file": pstr, "category": "security", "gate": "ast_os_shell", "message": f"Line {lno}: shell command execution sink '{func_name}()'"})
+        elif func_name in {"pickle.loads", "pickle.load", "marshal.loads", "marshal.load"}:
             bucket.append({"file": pstr, "category": "security", "gate": "ast_pickle_load", "message": f"Line {lno}: unsafe deserialization '{func_name}()'"})
         elif func_name == "yaml.load":
             has_safe = any(
@@ -349,7 +385,7 @@ def _scan_python_ast_sinks(pstr: str, tree: ast.AST, lines: list[str], strict: b
             )
             if not has_safe:
                 bucket.append({"file": pstr, "category": "security", "gate": "ast_unsafe_yaml", "message": f"Line {lno}: yaml.load() without SafeLoader"})
-        elif func_name.startswith("subprocess."):
+        elif func_name.startswith("subprocess.") or func_name in subprocess_aliases:
             for kw in node.keywords:
                 if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
                     bucket.append({"file": pstr, "category": "security", "gate": "ast_shell_true", "message": f"Line {lno}: '{func_name}(..., shell=True)' command-injection risk"})
@@ -424,11 +460,12 @@ def _scan_security_and_hygiene(
     errors: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
     pstr = str(path)
+    lines = text.splitlines()
 
     # 1. Trojan Source bidi controls
     for m in BIDI_CONTROL_RX.finditer(text):
         line_no = text.count("\n", 0, m.start()) + 1
-        line_text = text.splitlines()[line_no - 1] if line_no <= len(text.splitlines()) else ""
+        line_text = lines[line_no - 1] if line_no <= len(lines) else ""
         if "gate:ignore" in line_text:
             continue
         errors.append(
@@ -441,7 +478,7 @@ def _scan_security_and_hygiene(
         )
 
     # 2. High-confidence secret literals & high-entropy secret assignments
-    for line_no, line in enumerate(text.splitlines(), 1):
+    for line_no, line in enumerate(lines, 1):
         if "gate:ignore" in line:
             continue
         for rule_name, rx in SECRET_PATTERNS:
@@ -473,7 +510,7 @@ def _scan_security_and_hygiene(
     # 3. Git merge conflict markers
     for m in CONFLICT_MARKER_RX.finditer(text):
         line_no = text.count("\n", 0, m.start()) + 1
-        line_text = text.splitlines()[line_no - 1]
+        line_text = lines[line_no - 1] if line_no <= len(lines) else ""
         if "gate:ignore" in line_text:
             continue
         errors.append(
@@ -557,7 +594,7 @@ def check_file(
         errors.extend(sec_err)
         warnings.extend(sec_warn)
 
-    node_bin = shutil.which("node")
+    node_bin = _which_cached("node") if suffix in {".js", ".mjs", ".cjs", ".html", ".htm"} else None
 
     # --- Python (in-memory AST + compile: zero __pycache__ pollution!) ---
     if suffix in {".py", ".pyw"}:
@@ -580,7 +617,7 @@ def check_file(
                 errors.extend(ast_err)
                 warnings.extend(ast_warn)
         if enable_external:
-            ruff_bin = shutil.which("ruff")
+            ruff_bin = _which_cached("ruff")
             if ruff_bin:
                 rc, out, err = _run_tool([ruff_bin, "check", "--quiet", pstr], timeout)
                 if rc == 124:
@@ -722,12 +759,12 @@ def check_file(
 
     # --- TypeScript / Go / Rust / C / C++ / C# / Java / Kotlin ---
     elif suffix in {".ts", ".tsx", ".mts", ".cts", ".go", ".rs", ".c", ".h", ".cpp", ".hpp", ".cc", ".cs", ".java", ".kt"}:
-        bal = _check_balanced_delimiters(text)
+        bal = _check_balanced_delimiters(text, lang="rust" if suffix == ".rs" else "")
         if bal:
             errors.append({"file": pstr, "category": "syntax", "gate": "delimiter_balance", "message": bal})
         if enable_external:
             if suffix == ".go":
-                gofmt = shutil.which("gofmt")
+                gofmt = _which_cached("gofmt")
                 if gofmt:
                     rc, _, err = _run_tool([gofmt, "-e", pstr], timeout)
                     if rc != 0:
@@ -735,7 +772,7 @@ def check_file(
                 else:
                     skipped_tools.add("gofmt")
             elif suffix in {".c", ".cpp", ".cc"}:
-                cc = shutil.which("clang") or shutil.which("gcc")
+                cc = _which_cached("clang") or _which_cached("gcc")
                 if cc:
                     rc, _, err = _run_tool([cc, "-fsyntax-only", pstr], timeout)
                     if rc != 0:
@@ -753,7 +790,7 @@ def check_file(
 
     # --- Shell scripts ---
     elif suffix in {".sh", ".bash"}:
-        sh_bin = shutil.which("bash") or shutil.which("sh")
+        sh_bin = _which_cached("bash") or _which_cached("sh")
         if sh_bin:
             rc, _, err = _run_tool([sh_bin, "-n", pstr], timeout)
             if rc == 124:
@@ -765,7 +802,7 @@ def check_file(
 
     # --- PowerShell scripts ---
     elif suffix in {".ps1", ".psm1"}:
-        ps_bin = shutil.which("pwsh") or shutil.which("powershell")
+        ps_bin = _which_cached("pwsh") or _which_cached("powershell")
         if ps_bin:
             ps_cmd = (
                 "$e=$null; [void][System.Management.Automation.Language.Parser]::ParseFile("
@@ -797,7 +834,7 @@ def check_file(
                 }
             )
         if enable_external:
-            hadolint = shutil.which("hadolint")
+            hadolint = _which_cached("hadolint")
             if hadolint:
                 rc, out, err = _run_tool([hadolint, "--failure-threshold", "warning", pstr], timeout)
                 if rc != 0:

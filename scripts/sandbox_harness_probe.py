@@ -112,6 +112,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     if not cmd:
         print("Error: missing command after `run`", file=sys.stderr)
         return 4
+    if cmd[0] in {"python", "python3"}:
+        cmd[0] = sys.executable
 
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
@@ -134,7 +136,15 @@ def cmd_run(args: argparse.Namespace) -> int:
         kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
 
     t0 = time.monotonic()
-    proc = subprocess.Popen(cmd, **kwargs)  # type: ignore[arg-type]
+    try:
+        proc = subprocess.Popen(cmd, **kwargs)  # type: ignore[arg-type]
+    except OSError as exc:
+        msg = f"Failed to launch command {cmd[0]!r}: {exc}"
+        if args.json:
+            print(json.dumps({"status": "ERROR", "exit_code": 4, "message": msg}, indent=2, ensure_ascii=False))
+        else:
+            print(f"[ERROR] {msg}", file=sys.stderr)
+        return 4
     try:
         stdout, stderr = proc.communicate(timeout=args.timeout)
         elapsed = round(time.monotonic() - t0, 3)
