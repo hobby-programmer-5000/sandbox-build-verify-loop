@@ -305,6 +305,77 @@ class TestV21Hardening(unittest.TestCase):
             self.assertEqual(rb.returncode, 1, rb.stdout + rb.stderr)
             self.assertEqual(json.loads(rb.stdout)["mutants_killed"], 0)
 
+    def test_mutant_smoke_separates_timeouts_and_declared_equivalents(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            proj = pathlib.Path(td) / "proj"
+            proj.mkdir()
+            (proj / "calc.py").write_text(
+                "def add(a: int, b: int) -> int:\n"
+                "    return a + b\n",
+                encoding="utf-8",
+            )
+            # The assertion catches the mutant, but only after a long stall (a slow failure report).
+            (proj / "test_slow.py").write_text(
+                "import time, unittest, calc\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_add(self):\n"
+                "        if calc.add(2, 3) != 5:\n"
+                "            time.sleep(30)\n"
+                "        self.assertEqual(calc.add(2, 3), 5)\n",
+                encoding="utf-8",
+            )
+            r = _py(
+                str(MUTANT_SMOKE), "--root", str(proj), "--source", "calc.py",
+                "--test-cmd", "python -m unittest test_slow.py", "--timeout", "3", "--json",
+            )
+            data = json.loads(r.stdout)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertEqual((data["mutants_killed"], data["mutants_timed_out"]), (0, 1))
+            self.assertEqual(data["results"][0]["result"], "TIMEOUT")
+            self.assertTrue(any("timed out" in w for w in data["warnings"]))
+            r2 = _py(
+                str(MUTANT_SMOKE), "--root", str(proj), "--source", "calc.py",
+                "--test-cmd", "python -m unittest test_slow.py", "--timeout", "3",
+                "--timeouts-count-as-killed", "--json",
+            )
+            self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+
+            # `x <= 10` -> `x < 10` is equivalent here: at x == 10 both branches return 10.
+            (proj / "clamp.py").write_text(
+                "def clamp(x: int) -> int:\n"
+                "    return x if x <= 10 else 10\n",
+                encoding="utf-8",
+            )
+            (proj / "test_clamp.py").write_text(
+                "import unittest, clamp\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_clamp(self):\n"
+                "        self.assertEqual([clamp.clamp(v) for v in (9, 10, 11)], [9, 10, 10])\n",
+                encoding="utf-8",
+            )
+            r3 = _py(
+                str(MUTANT_SMOKE), "--root", str(proj), "--source", "clamp.py",
+                "--test-cmd", "python -m unittest test_clamp.py", "--json",
+            )
+            d3 = json.loads(r3.stdout)
+            self.assertEqual(d3["results"][0]["result"], "SURVIVED")
+            self.assertEqual(d3["results"][0]["source_line"], "return x if x <= 10 else 10")
+            r4 = _py(
+                str(MUTANT_SMOKE), "--root", str(proj), "--source", "clamp.py",
+                "--test-cmd", "python -m unittest test_clamp.py", "--min-killed", "0",
+                "--equivalent", "0=equal at the boundary x == 10", "--json",
+            )
+            d4 = json.loads(r4.stdout)
+            self.assertEqual(r4.returncode, 0, r4.stdout + r4.stderr)
+            self.assertEqual(d4["results"][0]["result"], "EQUIVALENT")
+            self.assertEqual(d4["results"][0]["equivalence_reason"], "equal at the boundary x == 10")
+            self.assertEqual((d4["mutants_declared_equivalent"], d4["kill_rate_base"]), (1, 0))
+            bad = _py(
+                str(MUTANT_SMOKE), "--root", str(proj), "--source", "clamp.py",
+                "--test-cmd", "python -m unittest test_clamp.py", "--equivalent", "zero", "--json",
+            )
+            self.assertEqual(bad.returncode, 4)
+
     def test_v22_rust_lifetimes_and_extended_ast_sinks(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             d = pathlib.Path(td)
