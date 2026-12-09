@@ -28,6 +28,13 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
+      - name: Check .claude/skills copy matches the root skill
+        shell: bash
+        run: |
+          for p in SKILL.md LICENSE scripts references; do
+            git diff --no-index --exit-code "$p" ".claude/skills/sandbox-build-verify-loop/$p"
+          done
+
       - name: Run static and strict AST security gates
         run: python -X utf8 -B scripts/run_static_gates.py --strict-security .
 
