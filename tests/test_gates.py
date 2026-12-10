@@ -165,6 +165,19 @@ class TestLoopGuard(unittest.TestCase):
             self.assertEqual(r4.returncode, 13)
             self.assertEqual(json.loads(r4.stdout)["decision"], "TEST_TAMPERING_DETECTED")
 
+    def test_no_progress_after_two_prior_failures_is_stuck(self) -> None:
+        # Different failing checks each cycle, same error signature, failure count not falling:
+        # the third record (exactly two earlier cycles) must stop the loop.
+        with tempfile.TemporaryDirectory() as td:
+            ledger = pathlib.Path(td) / "ledger.json"
+            self.assertEqual(_py(str(LOOP_GUARD), "init", "--state", str(ledger)).returncode, 0)
+            for name in ("t_a", "t_b"):
+                r = _py(str(LOOP_GUARD), "record", "--state", str(ledger), "--failed", name, "--error-text", "boom")
+                self.assertEqual(r.returncode, 0, r.stdout)
+            r3 = _py(str(LOOP_GUARD), "record", "--state", str(ledger), "--failed", "t_c", "--error-text", "boom")
+            self.assertEqual(r3.returncode, 10, r3.stdout)
+            self.assertEqual(json.loads(r3.stdout)["decision"], "STUCK_IDENTICAL_ERROR")
+
     def test_ping_pong_oscillation_detected(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             ledger = pathlib.Path(td) / "osc.json"
