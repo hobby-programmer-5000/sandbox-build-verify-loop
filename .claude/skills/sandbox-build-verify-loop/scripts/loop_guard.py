@@ -10,7 +10,7 @@ Tracks iteration state in an external JSON ledger (outside VCS) to enforce:
 
 Exit codes:
   0   PASS or CONTINUE (safe to proceed)
-  4   Invalid arguments or missing ledger
+  4   Invalid arguments, missing ledger, or project root not found (ROOT_NOT_FOUND)
   10  STUCK_IDENTICAL_ERROR (no-progress stop rule triggered)
   11  STUCK_OSCILLATION (A -> B -> A ping-pong cycle detected)
   12  REGRESSION_DETECTED (previously passing check regressed to failed)
@@ -206,13 +206,33 @@ def _parse_csv(val: str) -> list[str]:
     return sorted({item.strip() for item in val.split(",") if item.strip()})
 
 
+def _root_for_ledger(root: pathlib.Path, state_path: pathlib.Path) -> tuple[str, bool]:
+    """Store the root relative to the ledger file, so moving the project together with its ledger keeps working.
+    Falls back to the absolute path when no relative path exists (e.g. another drive on Windows)."""
+    try:
+        return pathlib.Path(os.path.relpath(root, state_path.resolve().parent)).as_posix(), True
+    except ValueError:
+        return str(root), False
+
+
+def _root_from_ledger(ledger: dict[str, Any], state_path: pathlib.Path) -> pathlib.Path | None:
+    raw = ledger.get("root")
+    if not raw:
+        return None
+    if ledger.get("root_relative_to_state"):
+        return (state_path.resolve().parent / raw).resolve()
+    return pathlib.Path(raw)
+
+
 def cmd_init(args: argparse.Namespace) -> int:
     root = pathlib.Path(args.root).resolve() if args.root else None
     state_path = pathlib.Path(args.state) if args.state else _default_state_path()
     state_path.parent.mkdir(parents=True, exist_ok=True)
+    stored_root, relative = _root_for_ledger(root, state_path) if root else (None, False)
     ledger = {
         "version": 2,
-        "root": str(root) if root else None,
+        "root": stored_root,
+        "root_relative_to_state": relative,
         "max_iterations": args.max_iterations,
         "baseline_tests": snapshot_tests(root) if root else {},
         "iterations": [],
@@ -238,9 +258,16 @@ def cmd_record(args: argparse.Namespace) -> int:
         return 4
 
     ledger = json.loads(state_path.read_text(encoding="utf-8"))
-    root = pathlib.Path(args.root).resolve() if args.root else (
-        pathlib.Path(ledger["root"]) if ledger.get("root") else None
-    )
+    root = pathlib.Path(args.root).resolve() if args.root else _root_from_ledger(ledger, state_path)
+    if root is not None and not root.is_dir():
+        # A missing root must not look like "every locked test was deleted" (exit 13): that is a moved project or a
+        # wrong path, not tampering. Older ledgers stored an absolute root that breaks when the project moves.
+        print(json.dumps({
+            "status": "ERROR", "exit_code": 4, "error": "ROOT_NOT_FOUND",
+            "message": f"Project root not found: {root}. Pass --root <project dir> (the ledger's root is "
+                       f"{'relative to the ledger file' if ledger.get('root_relative_to_state') and not args.root else 'as given'}).",
+        }, ensure_ascii=False))
+        return 4
 
     passed = _parse_csv(args.passed)
     failed = _parse_csv(args.failed)

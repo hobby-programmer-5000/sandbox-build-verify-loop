@@ -88,6 +88,7 @@ Run every cycle in strict fail-fast order:
    python -X utf8 scripts/loop_guard.py record --state <ledger> --passed <csv> --failed <csv> --error-text "<summary>"
    ```
    - **Exit `13` (`TEST_TAMPERING_DETECTED`):** Locked tests were modified/deleted during a fix cycle. Restore tests immediately (or pass `--allow-test-update` only for a genuine, user-aligned spec change).
+   - **Exit `4` with `ROOT_NOT_FOUND`:** The ledger's project root does not exist (the project moved, or an old ledger stored an absolute path). Pass `--root <project_dir>`; this is never treated as test tampering. New ledgers store the root relative to the ledger file, so moving the project together with its ledger keeps working.
    - **Exit `12` (`REGRESSION_DETECTED`):** Fix A broke previously passing check B. Revert/isolate the regressing hunk before continuing.
    - **Exit `11` (`STUCK_OSCILLATION`) or `10` (`STUCK_IDENTICAL_ERROR`) or `14` (`MAX_ITERATIONS_REACHED`):** Halt patching immediately; do not burn remaining compute. Escalate with exact failing evidence and root-cause hypothesis.
    - Always re-run the **full** verification suite after each fix. Never declare pass from a single narrowed test.

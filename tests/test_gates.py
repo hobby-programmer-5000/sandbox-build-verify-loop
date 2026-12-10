@@ -175,6 +175,49 @@ class TestLoopGuard(unittest.TestCase):
             self.assertEqual(r3.returncode, 11)
             self.assertEqual(json.loads(r3.stdout)["decision"], "STUCK_OSCILLATION")
 
+    def test_moved_project_keeps_lock_and_missing_root_is_not_tampering(self) -> None:
+        # A-1: the root is stored relative to the ledger, so a project moved together with its ledger still finds
+        # its locked tests; a root that no longer exists is ROOT_NOT_FOUND (exit 4), never TEST_TAMPERING (exit 13).
+        with tempfile.TemporaryDirectory() as td:
+            proj = pathlib.Path(td) / "a" / "proj"
+            (proj / "tests").mkdir(parents=True)
+            tfile = proj / "tests" / "test_app.py"
+            tfile.write_text("def test_ok():\n    assert 1 == 1\n", encoding="utf-8")
+            ledger = proj / ".loop" / "guard.json"
+            r0 = _py(str(LOOP_GUARD), "init", "--root", str(proj), "--state", str(ledger))
+            self.assertEqual(r0.returncode, 0, r0.stdout)
+            stored = json.loads(ledger.read_text(encoding="utf-8"))
+            self.assertTrue(stored["root_relative_to_state"])
+            self.assertFalse(pathlib.Path(stored["root"]).is_absolute())
+
+            moved = pathlib.Path(td) / "b" / "elsewhere"
+            moved.parent.mkdir()
+            shutil.move(str(proj), str(moved))
+            mledger = moved / ".loop" / "guard.json"
+            r1 = _py(str(LOOP_GUARD), "record", "--state", str(mledger), "--passed", "test_ok")
+            self.assertEqual(r1.returncode, 0, r1.stdout)
+            self.assertEqual(json.loads(r1.stdout)["decision"], "VERIFIED_PASS")
+
+            # The lock still works after the move: editing the locked test is tampering.
+            (moved / "tests" / "test_app.py").write_text("def test_ok():\n    pass\n", encoding="utf-8")
+            r2 = _py(str(LOOP_GUARD), "record", "--state", str(mledger), "--passed", "test_ok")
+            self.assertEqual(r2.returncode, 13, r2.stdout)
+
+            # Old-style ledger with an absolute root that is gone: clear error, not tampering.
+            old = json.loads(mledger.read_text(encoding="utf-8"))
+            old["root"] = str(pathlib.Path(td) / "gone" / "proj")
+            old["root_relative_to_state"] = False
+            old["iterations"] = []
+            mledger.write_text(json.dumps(old), encoding="utf-8")
+            r3 = _py(str(LOOP_GUARD), "record", "--state", str(mledger), "--passed", "test_ok")
+            self.assertEqual(r3.returncode, 4, r3.stdout)
+            self.assertEqual(json.loads(r3.stdout)["error"], "ROOT_NOT_FOUND")
+
+            # An explicit --root still overrides the stored one.
+            (moved / "tests" / "test_app.py").write_text("def test_ok():\n    assert 1 == 1\n", encoding="utf-8")
+            r4 = _py(str(LOOP_GUARD), "record", "--state", str(mledger), "--root", str(moved), "--passed", "test_ok")
+            self.assertEqual(r4.returncode, 0, r4.stdout)
+
 
 class TestSandboxHarnessProbe(unittest.TestCase):
     def test_free_port_and_wait_http_and_timeout_run(self) -> None:
