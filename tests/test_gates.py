@@ -175,6 +175,49 @@ class TestLoopGuard(unittest.TestCase):
             self.assertEqual(r3.returncode, 11)
             self.assertEqual(json.loads(r3.stdout)["decision"], "STUCK_OSCILLATION")
 
+    def test_moved_project_keeps_lock_and_missing_root_is_not_tampering(self) -> None:
+        # A-1: the root is stored relative to the ledger, so a project moved together with its ledger still finds
+        # its locked tests; a root that no longer exists is ROOT_NOT_FOUND (exit 4), never TEST_TAMPERING (exit 13).
+        with tempfile.TemporaryDirectory() as td:
+            proj = pathlib.Path(td) / "a" / "proj"
+            (proj / "tests").mkdir(parents=True)
+            tfile = proj / "tests" / "test_app.py"
+            tfile.write_text("def test_ok():\n    assert 1 == 1\n", encoding="utf-8")
+            ledger = proj / ".loop" / "guard.json"
+            r0 = _py(str(LOOP_GUARD), "init", "--root", str(proj), "--state", str(ledger))
+            self.assertEqual(r0.returncode, 0, r0.stdout)
+            stored = json.loads(ledger.read_text(encoding="utf-8"))
+            self.assertTrue(stored["root_relative_to_state"])
+            self.assertFalse(pathlib.Path(stored["root"]).is_absolute())
+
+            moved = pathlib.Path(td) / "b" / "elsewhere"
+            moved.parent.mkdir()
+            shutil.move(str(proj), str(moved))
+            mledger = moved / ".loop" / "guard.json"
+            r1 = _py(str(LOOP_GUARD), "record", "--state", str(mledger), "--passed", "test_ok")
+            self.assertEqual(r1.returncode, 0, r1.stdout)
+            self.assertEqual(json.loads(r1.stdout)["decision"], "VERIFIED_PASS")
+
+            # The lock still works after the move: editing the locked test is tampering.
+            (moved / "tests" / "test_app.py").write_text("def test_ok():\n    pass\n", encoding="utf-8")
+            r2 = _py(str(LOOP_GUARD), "record", "--state", str(mledger), "--passed", "test_ok")
+            self.assertEqual(r2.returncode, 13, r2.stdout)
+
+            # Old-style ledger with an absolute root that is gone: clear error, not tampering.
+            old = json.loads(mledger.read_text(encoding="utf-8"))
+            old["root"] = str(pathlib.Path(td) / "gone" / "proj")
+            old["root_relative_to_state"] = False
+            old["iterations"] = []
+            mledger.write_text(json.dumps(old), encoding="utf-8")
+            r3 = _py(str(LOOP_GUARD), "record", "--state", str(mledger), "--passed", "test_ok")
+            self.assertEqual(r3.returncode, 4, r3.stdout)
+            self.assertEqual(json.loads(r3.stdout)["error"], "ROOT_NOT_FOUND")
+
+            # An explicit --root still overrides the stored one.
+            (moved / "tests" / "test_app.py").write_text("def test_ok():\n    assert 1 == 1\n", encoding="utf-8")
+            r4 = _py(str(LOOP_GUARD), "record", "--state", str(mledger), "--root", str(moved), "--passed", "test_ok")
+            self.assertEqual(r4.returncode, 0, r4.stdout)
+
 
 class TestSandboxHarnessProbe(unittest.TestCase):
     def test_free_port_and_wait_http_and_timeout_run(self) -> None:
@@ -264,6 +307,37 @@ class TestV21Hardening(unittest.TestCase):
             self.assertEqual(r.returncode, 13)
             self.assertEqual(json.loads(r.stdout)["decision"], "TEST_TAMPERING_DETECTED")
 
+    def test_loop_guard_new_run_restarts_iterations_and_keeps_locks(self) -> None:
+        # A ledger carried across pipeline runs (to keep the test locks) used to keep counting:
+        # iteration 10 of max 5 still passed. `new-run` restarts the count and keeps the baseline.
+        with tempfile.TemporaryDirectory() as td:
+            proj = pathlib.Path(td) / "proj"
+            (proj / "tests").mkdir(parents=True)
+            (proj / "tests" / "test_a.py").write_text("def test_a():\n    assert 1 + 1 == 2\n", encoding="utf-8")
+            ledger = pathlib.Path(td) / "ledger.json"
+            self.assertEqual(_py(str(LOOP_GUARD), "init", "--root", str(proj), "--state", str(ledger), "--max-iterations", "2").returncode, 0)
+            for _ in range(3):
+                r = _py(str(LOOP_GUARD), "record", "--state", str(ledger), "--passed", "unit,static")
+            third = json.loads(r.stdout)
+            self.assertEqual((third["iteration"], third["decision"]), (3, "VERIFIED_PASS"))
+            self.assertIn("past the cap", json.dumps(third))
+            self.assertEqual(_py(str(LOOP_GUARD), "new-run", "--state", str(ledger), "--reason", " ").returncode, 4)
+            nr = _py(str(LOOP_GUARD), "new-run", "--state", str(ledger), "--reason", "review reopened build")
+            self.assertEqual(nr.returncode, 0, nr.stdout + nr.stderr)
+            self.assertEqual(json.loads(nr.stdout)["run"], 2)
+            r1 = json.loads(_py(str(LOOP_GUARD), "record", "--state", str(ledger), "--passed", "unit,static").stdout)
+            self.assertEqual((r1["run"], r1["iteration"]), (2, 1))
+            self.assertFalse("past the cap" in json.dumps(r1))
+            # A check that passed in run 1 and fails now is still a regression.
+            rg = _py(str(LOOP_GUARD), "record", "--state", str(ledger), "--passed", "static", "--failed", "unit")
+            self.assertEqual(rg.returncode, 12, rg.stdout)
+            # The test locks survive the new run.
+            (proj / "tests" / "test_a.py").write_text("def test_a():\n    assert True\n", encoding="utf-8")
+            rt = _py(str(LOOP_GUARD), "record", "--state", str(ledger), "--passed", "unit,static")
+            self.assertEqual(rt.returncode, 13, rt.stdout)
+            st = json.loads(_py(str(LOOP_GUARD), "status", "--state", str(ledger)).stdout)
+            self.assertEqual((st["run"], st["previous_runs"]), (2, 1))
+
     def test_mutant_smoke_passes_on_real_tests_and_fails_on_tautological_tests(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             proj = pathlib.Path(td) / "proj"
@@ -304,6 +378,122 @@ class TestV21Hardening(unittest.TestCase):
             )
             self.assertEqual(rb.returncode, 1, rb.stdout + rb.stderr)
             self.assertEqual(json.loads(rb.stdout)["mutants_killed"], 0)
+
+    def test_mutant_smoke_extended_operators_catch_off_by_one_and_dropped_not(self) -> None:
+        # A suite that never probes the upper bound or the default argument: the basic operator set
+        # (comparison swaps, +/- swaps, bool flips) cannot tell, the extended one (int constants +/-1,
+        # dropped `not`) can. Found by a clean-room review of the loop-engineering 2026-12 experiments.
+        with tempfile.TemporaryDirectory() as td:
+            proj = pathlib.Path(td) / "proj"
+            proj.mkdir()
+            (proj / "blk.py").write_text(
+                "def in_block(c: int, lo: int) -> bool:\n"
+                "    return lo <= c and c < lo + 588 - 0\n"
+                "def take(n: int = 1) -> int:\n"
+                "    return n\n"
+                "def ok(x: float) -> bool:\n"
+                "    if type(x) is float:\n"
+                "        return x == x\n"
+                "    if not x == x:\n"
+                "        return False\n"
+                "    return True\n",
+                encoding="utf-8",
+            )
+            (proj / "test_blk.py").write_text(
+                "import unittest, blk\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_some(self):\n"
+                "        self.assertTrue(blk.in_block(100, 100))\n"
+                "        self.assertFalse(blk.in_block(99, 100))\n"
+                "        self.assertFalse(blk.in_block(100 + 588 + 5, 100))\n"
+                "        self.assertEqual(blk.take(3), 3)\n"
+                "        self.assertTrue(blk.ok(1.0))\n",
+                encoding="utf-8",
+            )
+            base = ["--root", str(proj), "--source", "blk.py", "--test-cmd", "python -m unittest test_blk.py",
+                    "--max-mutants", "100", "--json"]
+            basic = json.loads(_py(str(MUTANT_SMOKE), *base).stdout)
+            self.assertEqual(basic["operators"], "basic")
+            self.assertFalse(any(r["kind"] in ("const", "not") for r in basic["results"]))
+            self.assertEqual(basic["mutation_sites_pool"], basic["mutants_tested"])
+            ext = json.loads(_py(str(MUTANT_SMOKE), *base, "--extended-operators").stdout)
+            self.assertEqual(ext["operators"], "extended")
+            survived = {(r["kind"], r["line"], r["to"]) for r in ext["results"] if r["result"] == "SURVIVED"}
+            self.assertIn(("const", 2, "589"), survived)   # upper bound + 1 is never probed
+            self.assertIn(("const", 3, "2"), survived)     # default n=1 is never used
+            self.assertIn(("not", 8, "(dropped)"), survived)  # the non-float path is never taken
+            self.assertGreater(ext["mutants_tested"], basic["mutants_tested"])
+
+    def test_mutant_smoke_separates_timeouts_and_declared_equivalents(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            proj = pathlib.Path(td) / "proj"
+            proj.mkdir()
+            (proj / "calc.py").write_text(
+                "def add(a: int, b: int) -> int:\n"
+                "    return a + b\n",
+                encoding="utf-8",
+            )
+            # The assertion catches the mutant, but only after a long stall (a slow failure report).
+            (proj / "test_slow.py").write_text(
+                "import time, unittest, calc\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_add(self):\n"
+                "        if calc.add(2, 3) != 5:\n"
+                "            time.sleep(30)\n"
+                "        self.assertEqual(calc.add(2, 3), 5)\n",
+                encoding="utf-8",
+            )
+            r = _py(
+                str(MUTANT_SMOKE), "--root", str(proj), "--source", "calc.py",
+                "--test-cmd", "python -m unittest test_slow.py", "--timeout", "3", "--json",
+            )
+            data = json.loads(r.stdout)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertEqual((data["mutants_killed"], data["mutants_timed_out"]), (0, 1))
+            self.assertEqual(data["results"][0]["result"], "TIMEOUT")
+            self.assertTrue(any("timed out" in w for w in data["warnings"]))
+            r2 = _py(
+                str(MUTANT_SMOKE), "--root", str(proj), "--source", "calc.py",
+                "--test-cmd", "python -m unittest test_slow.py", "--timeout", "3",
+                "--timeouts-count-as-killed", "--json",
+            )
+            self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+
+            # `x <= 10` -> `x < 10` is equivalent here: at x == 10 both branches return 10.
+            (proj / "clamp.py").write_text(
+                "def clamp(x: int) -> int:\n"
+                "    return x if x <= 10 else 10\n",
+                encoding="utf-8",
+            )
+            (proj / "test_clamp.py").write_text(
+                "import unittest, clamp\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_clamp(self):\n"
+                "        self.assertEqual([clamp.clamp(v) for v in (9, 10, 11)], [9, 10, 10])\n",
+                encoding="utf-8",
+            )
+            r3 = _py(
+                str(MUTANT_SMOKE), "--root", str(proj), "--source", "clamp.py",
+                "--test-cmd", "python -m unittest test_clamp.py", "--json",
+            )
+            d3 = json.loads(r3.stdout)
+            self.assertEqual(d3["results"][0]["result"], "SURVIVED")
+            self.assertEqual(d3["results"][0]["source_line"], "return x if x <= 10 else 10")
+            r4 = _py(
+                str(MUTANT_SMOKE), "--root", str(proj), "--source", "clamp.py",
+                "--test-cmd", "python -m unittest test_clamp.py", "--min-killed", "0",
+                "--equivalent", "0=equal at the boundary x == 10", "--json",
+            )
+            d4 = json.loads(r4.stdout)
+            self.assertEqual(r4.returncode, 0, r4.stdout + r4.stderr)
+            self.assertEqual(d4["results"][0]["result"], "EQUIVALENT")
+            self.assertEqual(d4["results"][0]["equivalence_reason"], "equal at the boundary x == 10")
+            self.assertEqual((d4["mutants_declared_equivalent"], d4["kill_rate_base"]), (1, 0))
+            bad = _py(
+                str(MUTANT_SMOKE), "--root", str(proj), "--source", "clamp.py",
+                "--test-cmd", "python -m unittest test_clamp.py", "--equivalent", "zero", "--json",
+            )
+            self.assertEqual(bad.returncode, 4)
 
     def test_v22_rust_lifetimes_and_extended_ast_sinks(self) -> None:
         with tempfile.TemporaryDirectory() as td:

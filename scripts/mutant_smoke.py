@@ -8,6 +8,14 @@ the test suite actually FAILS (kills the mutant) rather than passing tautologica
 
 Zero external dependencies (Python 3.10+ stdlib).
 
+Result classes per mutant:
+  KILLED      the test command exited non-zero within --timeout
+  SURVIVED    the test command passed: the suite did not notice the fault
+  TIMEOUT     the test command did not finish within --timeout. NOT counted as killed by default: a slow
+              failure report (e.g. a huge assertion diff) and a genuine hang look the same from outside.
+              Re-run with a larger --timeout, or pass --timeouts-count-as-killed when hangs are the expected kill.
+  EQUIVALENT  survived, but declared equivalent with --equivalent ID=REASON (excluded from the kill-rate base)
+
 Exit codes:
   0  Killed >= --min-killed mutant(s) (test suite is fault-sensitive)
   1  Killed < --min-killed mutants (tautological or over-mocked test suite detected)
@@ -54,6 +62,10 @@ BINOP_SWAPS: dict[type[ast.operator], type[ast.operator]] = {
 }
 
 
+def _is_int_const(node: ast.AST) -> bool:
+    return isinstance(node, ast.Constant) and type(node.value) is int
+
+
 def _is_main_guard(node: ast.AST) -> bool:
     if not isinstance(node, ast.If):
         return False
@@ -75,8 +87,13 @@ def _is_type_checking_guard(node: ast.AST) -> bool:
     return False
 
 
-def _collect_mutation_sites(tree: ast.AST) -> tuple[list[dict[str, Any]], int]:
-    """Collect AST mutation sites, filtering dead/equivalent guards (__main__, TYPE_CHECKING, CLI default bools)."""
+def _collect_mutation_sites(tree: ast.AST, extended: bool = False) -> tuple[list[dict[str, Any]], int]:
+    """Collect AST mutation sites, filtering dead/equivalent guards (__main__, TYPE_CHECKING, CLI default bools).
+
+    With ``extended``, integer constants also get a +1 and a -1 mutant (off-by-one bounds, default
+    arguments) and ``not x`` gets a mutant that drops the ``not``. Site ids follow the same traversal
+    order as ``_apply_mutation``.
+    """
     sites: list[dict[str, Any]] = []
     filtered = 0
     idx = 0
@@ -98,6 +115,13 @@ def _collect_mutation_sites(tree: ast.AST) -> tuple[list[dict[str, Any]], int]:
         elif isinstance(node, ast.Constant) and isinstance(node.value, bool):
             sites.append({"id": idx, "kind": "bool", "line": lno, "in_func": in_func, "from": str(node.value), "to": str(not node.value)})
             idx += 1
+        elif extended and _is_int_const(node):
+            for d in (1, -1):
+                sites.append({"id": idx, "kind": "const", "line": lno, "in_func": in_func, "from": str(node.value), "to": str(node.value + d)})
+                idx += 1
+        elif extended and isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            sites.append({"id": idx, "kind": "not", "line": lno, "in_func": in_func, "from": "not", "to": "(dropped)"})
+            idx += 1
         elif isinstance(node, ast.BinOp) and type(node.op) in BINOP_SWAPS:
             sites.append({"id": idx, "kind": "binop", "line": lno, "in_func": in_func, "from": type(node.op).__name__, "to": BINOP_SWAPS[type(node.op)].__name__})
             idx += 1
@@ -110,7 +134,7 @@ def _collect_mutation_sites(tree: ast.AST) -> tuple[list[dict[str, Any]], int]:
     return sites, filtered
 
 
-def _apply_mutation(tree: ast.AST, target_id: int) -> ast.AST:
+def _apply_mutation(tree: ast.AST, target_id: int, extended: bool = False) -> ast.AST:
     cloned = copy.deepcopy(tree)
     idx = 0
     done = False
@@ -131,6 +155,19 @@ def _apply_mutation(tree: ast.AST, target_id: int) -> ast.AST:
         elif isinstance(node, ast.Constant) and isinstance(node.value, bool):
             if idx == target_id:
                 node.value = not node.value
+                done = True
+                return
+            idx += 1
+        elif extended and _is_int_const(node):
+            for d in (1, -1):
+                if idx == target_id:
+                    node.value = node.value + d
+                    done = True
+                    return
+                idx += 1
+        elif extended and isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            if idx == target_id:
+                node.op = ast.UAdd()  # `not x` -> `+x`: same truthiness as x for bools and numbers
                 done = True
                 return
             idx += 1
@@ -173,7 +210,8 @@ def _kill_tree(pid: int) -> None:
                 pass
 
 
-def _run_test_cmd(cmd: list[str], cwd: pathlib.Path, timeout: float) -> tuple[int, str]:
+def _run_test_cmd(cmd: list[str], cwd: pathlib.Path, timeout: float) -> tuple[int, str, bool]:
+    """Run the test command; returns (returncode, short message, timed_out)."""
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
@@ -194,14 +232,14 @@ def _run_test_cmd(cmd: list[str], cwd: pathlib.Path, timeout: float) -> tuple[in
     proc = subprocess.Popen(cmd, **kwargs)
     try:
         stdout, stderr = proc.communicate(timeout=timeout)
-        return int(proc.returncode), (stderr or stdout).strip()[:240]
+        return int(proc.returncode), (stderr or stdout).strip()[:240], False
     except subprocess.TimeoutExpired:
         _kill_tree(proc.pid)
         try:
             proc.communicate(timeout=3)
         except Exception:
             pass
-        return 124, f"Timed out after {timeout}s"
+        return 124, f"Timed out after {timeout}s", True
 
 
 def run_mutant_smoke(
@@ -212,14 +250,18 @@ def run_mutant_smoke(
     max_mutants: int = 5,
     min_killed: int = 1,
     timeout: float = 20.0,
+    equivalent: dict[int, str] | None = None,
+    timeouts_count_as_killed: bool = False,
+    extended_operators: bool = False,
 ) -> dict[str, Any]:
+    equivalent = equivalent or {}
     src_abs = (root / source_rel).resolve()
     if not src_abs.exists():
         return {"status": "ERROR", "exit_code": 4, "message": f"Source file not found: {src_abs}"}
 
     src_text = src_abs.read_text(encoding="utf-8")
     tree = ast.parse(src_text, filename=str(src_abs))
-    sites, filtered_dead = _collect_mutation_sites(tree)
+    sites, filtered_dead = _collect_mutation_sites(tree, extended_operators)
     if not sites:
         return {"status": "ERROR", "exit_code": 4, "message": f"No mutable operators found in {source_rel}"}
 
@@ -228,7 +270,7 @@ def run_mutant_smoke(
         shutil.copytree(root, sandbox, ignore=IGNORE_DIRS)
 
         # 1. Confirm baseline passes in isolated sandbox
-        base_rc, base_msg = _run_test_cmd(test_cmd, sandbox, timeout)
+        base_rc, base_msg, _ = _run_test_cmd(test_cmd, sandbox, timeout)
         if base_rc != 0:
             return {
                 "status": "BASELINE_FAILED",
@@ -240,32 +282,74 @@ def run_mutant_smoke(
         sandbox_src = sandbox / source_rel
         selected = _select_distributed_sites(sites, max_mutants)
         results: list[dict[str, Any]] = []
-        killed = 0
+        killed = timed_out = equiv = 0
+        src_lines = src_text.splitlines()
 
         for site in selected:
-            mutated_tree = _apply_mutation(tree, site["id"])
+            mutated_tree = _apply_mutation(tree, site["id"], extended_operators)
             ast.fix_missing_locations(mutated_tree)
             sandbox_src.write_text(ast.unparse(mutated_tree) + "\n", encoding="utf-8")
-            rc, _ = _run_test_cmd(test_cmd, sandbox, timeout)
-            status = "KILLED" if rc != 0 else "SURVIVED"
-            if status == "KILLED":
+            rc, _, was_timeout = _run_test_cmd(test_cmd, sandbox, timeout)
+            entry: dict[str, Any] = {**site, "test_rc": rc}
+            if was_timeout:
+                timed_out += 1
+                entry["result"] = "TIMEOUT"
+                if timeouts_count_as_killed:
+                    killed += 1
+            elif rc != 0:
                 killed += 1
-            results.append({**site, "result": status, "test_rc": rc})
+                entry["result"] = "KILLED"
+            elif site["id"] in equivalent:
+                equiv += 1
+                entry["result"] = "EQUIVALENT"
+                entry["equivalence_reason"] = equivalent[site["id"]]
+            else:
+                entry["result"] = "SURVIVED"
+            if entry["result"] != "KILLED" and 0 < site["line"] <= len(src_lines):
+                entry["source_line"] = src_lines[site["line"] - 1].strip()
+            if site["id"] in equivalent and entry["result"] != "EQUIVALENT":
+                entry["equivalence_annotation_unused"] = True
+            results.append(entry)
             # Restore original source before next mutant
             sandbox_src.write_text(src_text, encoding="utf-8")
 
     tested = len(results)
-    kill_rate = round((killed / tested) * 100.0, 1) if tested else 0.0
+    base = tested - equiv
+    kill_rate = round((killed / base) * 100.0, 1) if base else 0.0
     ok = killed >= min_killed
+    warnings = []
+    if timed_out and not timeouts_count_as_killed:
+        warnings.append(
+            f"{timed_out} mutant(s) timed out and were NOT counted as killed; a slow failure report and a hang "
+            "look the same. Re-run with a larger --timeout or make failures fast."
+        )
+    survivors = [r["id"] for r in results if r["result"] == "SURVIVED"]
+    if survivors:
+        warnings.append(
+            f"survivor id(s) {survivors}: inspect source_line; add a test, or declare with --equivalent ID=REASON "
+            "only if no input can tell the mutant apart."
+        )
+    unknown = sorted(set(equivalent) - {r["id"] for r in results})
+    if unknown:
+        warnings.append(f"--equivalent id(s) {unknown} were not among the tested mutants")
     return {
         "status": "PASS" if ok else "FAIL",
         "exit_code": 0 if ok else 1,
         "source": source_rel.as_posix(),
+        "operators": "extended" if extended_operators else "basic",
+        "mutation_sites_total": len(sites),
+        # Sites inside functions are preferred; module-level sites are tested only when no function has any.
+        "mutation_sites_pool": len([x for x in sites if x.get("in_func")]) or len(sites),
         "mutants_tested": tested,
         "mutants_killed": killed,
+        "mutants_timed_out": timed_out,
+        "timeouts_counted_as_killed": timeouts_count_as_killed,
+        "mutants_declared_equivalent": equiv,
         "filtered_dead_or_equiv": filtered_dead,
         "kill_rate_pct": kill_rate,
+        "kill_rate_base": base,
         "min_killed_required": min_killed,
+        "warnings": warnings,
         "results": results,
     }
 
@@ -283,8 +367,31 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-mutants", type=int, default=5, help="Max mutants to test (default: 5).")
     p.add_argument("--min-killed", type=int, default=1, help="Minimum mutants that must be killed (default: 1).")
     p.add_argument("--timeout", type=float, default=20.0, help="Per-run timeout in seconds (default: 20).")
+    p.add_argument(
+        "--equivalent", action="append", default=[], metavar="ID=REASON",
+        help="Declare a surviving mutant equivalent (repeatable). Excluded from the kill-rate base; the reason is recorded.",
+    )
+    p.add_argument(
+        "--timeouts-count-as-killed", action="store_true",
+        help="Count TIMEOUT mutants as killed (only when a hang is the expected failure mode).",
+    )
+    p.add_argument(
+        "--extended-operators", action="store_true",
+        help="Also mutate integer constants by +1 and -1 (off-by-one bounds, default arguments) and drop `not`. "
+             "Roughly doubles the mutant count; use with a --max-mutants that covers every site.",
+    )
     p.add_argument("--json", action="store_true", help="Emit structured JSON to stdout.")
     return p
+
+
+def _parse_equivalent(items: list[str]) -> dict[int, str]:
+    out: dict[int, str] = {}
+    for item in items:
+        mid, sep, reason = item.partition("=")
+        if not sep or not mid.strip().isdigit() or not reason.strip():
+            raise ValueError(f"--equivalent expects ID=REASON, got {item!r}")
+        out[int(mid)] = reason.strip()
+    return out
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -292,6 +399,11 @@ def main(argv: list[str] | None = None) -> int:
     root = pathlib.Path(args.root).resolve()
     if not root.is_dir():
         print(json.dumps({"status": "ERROR", "exit_code": 4, "message": f"Root not found: {root}"}) if args.json else f"[FAIL] Root not found: {root}", file=sys.stderr)
+        return 4
+    try:
+        equivalent = _parse_equivalent(args.equivalent)
+    except ValueError as exc:
+        print(json.dumps({"status": "ERROR", "exit_code": 4, "message": str(exc)}) if args.json else f"[FAIL] {exc}", file=sys.stderr)
         return 4
     cmd = shlex.split(args.test_cmd, posix=(os.name != "nt"))
     if os.name == "nt":
@@ -311,15 +423,21 @@ def main(argv: list[str] | None = None) -> int:
         max_mutants=args.max_mutants,
         min_killed=args.min_killed,
         timeout=args.timeout,
+        equivalent=equivalent,
+        timeouts_count_as_killed=args.timeouts_count_as_killed,
+        extended_operators=args.extended_operators,
     )
     if args.json:
         print(json.dumps(res, indent=2, ensure_ascii=False))
     else:
         if res["exit_code"] == 0:
             print(
-                f"[PASS] Mutant smoke ({res['source']}): killed {res['mutants_killed']}/{res['mutants_tested']} "
-                f"({res['kill_rate_pct']}%) mutants."
+                f"[PASS] Mutant smoke ({res['source']}): killed {res['mutants_killed']}/{res['kill_rate_base']} "
+                f"({res['kill_rate_pct']}%) mutants; timed out {res['mutants_timed_out']}, "
+                f"declared equivalent {res['mutants_declared_equivalent']}."
             )
+            for w in res.get("warnings", []):
+                print(f"[WARN] {w}")
         else:
             print(f"[FAIL] Mutant smoke: {res.get('message') or res}", file=sys.stderr)
     return int(res["exit_code"])

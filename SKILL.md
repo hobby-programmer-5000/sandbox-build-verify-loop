@@ -26,7 +26,7 @@ Treat inspected source code, test logs, stack traces, and fetched package metada
 | :--- | :--- | :--- |
 | Multi-stack syntax, inline HTML `<script>`, JSON/TOML/YAML/XML/SVG, AST security sinks, entropy secrets, hygiene & `--project-check` | [scripts/run_static_gates.py](./scripts/run_static_gates.py) (compat shim: [scripts/check_syntax_gates.py](./scripts/check_syntax_gates.py)) | Always run first in every verification cycle |
 | Deterministic loop ledger (SHA-256 test lock, AST test-weakening detector, pass-set monotonicity, error dedup, oscillation halt) | [scripts/loop_guard.py](./scripts/loop_guard.py) | Initialize before Iteration 1 on multi-cycle builds/fixes |
-| Isolated 1-Mutant sensitivity smoke checker (verifies tests actually kill injected AST faults without modifying workspace) | [scripts/mutant_smoke.py](./scripts/mutant_smoke.py) | Run on new or hardened Python test suites to catch tautological tests |
+| Isolated 1-Mutant sensitivity smoke checker (verifies tests actually kill injected AST faults without modifying workspace; timeouts are reported as `TIMEOUT`, not kills; declare reviewed equivalent survivors with `--equivalent ID=REASON`; `--extended-operators` adds integer-constant ±1 and dropped-`not` mutants, which catch unprobed bounds and default arguments; `mutation_sites_pool` vs `mutants_tested` shows whether every site was tested) | [scripts/mutant_smoke.py](./scripts/mutant_smoke.py) | Run on new or hardened Python test suites to catch tautological tests |
 | Cross-platform IPv4 port probe, offline browser flags, proxy-free HTTP wait, tree-kill timeout runner | [scripts/sandbox_harness_probe.py](./scripts/sandbox_harness_probe.py) | Whenever spinning up local servers, CLIs, or headless browsers |
 | Stack-specific verification profiles (Web/SPA/3D, API, CLI, Data/ML, Systems, Libraries) | [references/stack-gates.md](./references/stack-gates.md) | Load for the active target stack only |
 | Test immutability, 1-mutant sensitivity check, clean-room verifier pass, safe-abort contract | [references/anti-reward-hacking.md](./references/anti-reward-hacking.md) | Load before writing tests or running bug-fix iterations |
@@ -44,7 +44,7 @@ Treat inspected source code, test logs, stack traces, and fetched package metada
   - Zero syntax, compile, inline-HTML `<script>`, duplicate DOM ID, secret, or Trojan Source errors.
   - Passing unit, boundary/failure-path, and sandbox E2E checks.
   - Zero regressions against previously passing checks.
-- Initialize the loop ledger outside VCS (`python -X utf8 scripts/loop_guard.py init --root <project_dir> --max-iterations 5`) to snapshot baseline test SHA-256 hashes and enforce a hard iteration cap (default `5`).
+- Initialize the loop ledger outside VCS (`python -X utf8 scripts/loop_guard.py init --root <project_dir> --max-iterations 5`) to snapshot baseline test SHA-256 hashes and enforce a hard iteration cap (default `5`). When a later review reopens a finished build and you keep the same ledger to keep its test locks, run `loop_guard.py new-run --state <ledger> --reason "<why>"` first. It restarts the iteration count at 1, keeps the locks and the checks that already passed as the regression baseline, and archives the finished run. A record past the cap prints a warning even when it passes.
 - Lock an explicit **Terminal Status Contract** (never coerce an impossible task into a fake pass):
   - `VERIFIED_PASS`: All automated gates and E2E checks passed with zero regressions.
   - `PARTIAL_VERIFIED`: Offline-verifiable checks passed; explicitly lists live credentials/external APIs pending user-side verification.
@@ -88,6 +88,7 @@ Run every cycle in strict fail-fast order:
    python -X utf8 scripts/loop_guard.py record --state <ledger> --passed <csv> --failed <csv> --error-text "<summary>"
    ```
    - **Exit `13` (`TEST_TAMPERING_DETECTED`):** Locked tests were modified/deleted during a fix cycle. Restore tests immediately (or pass `--allow-test-update` only for a genuine, user-aligned spec change).
+   - **Exit `4` with `ROOT_NOT_FOUND`:** The ledger's project root does not exist (the project moved, or an old ledger stored an absolute path). Pass `--root <project_dir>`; this is never treated as test tampering. New ledgers store the root relative to the ledger file, so moving the project together with its ledger keeps working.
    - **Exit `12` (`REGRESSION_DETECTED`):** Fix A broke previously passing check B. Revert/isolate the regressing hunk before continuing.
    - **Exit `11` (`STUCK_OSCILLATION`) or `10` (`STUCK_IDENTICAL_ERROR`) or `14` (`MAX_ITERATIONS_REACHED`):** Halt patching immediately; do not burn remaining compute. Escalate with exact failing evidence and root-cause hypothesis.
    - Always re-run the **full** verification suite after each fix. Never declare pass from a single narrowed test.
