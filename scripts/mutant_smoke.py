@@ -62,6 +62,10 @@ BINOP_SWAPS: dict[type[ast.operator], type[ast.operator]] = {
 }
 
 
+def _is_int_const(node: ast.AST) -> bool:
+    return isinstance(node, ast.Constant) and type(node.value) is int
+
+
 def _is_main_guard(node: ast.AST) -> bool:
     if not isinstance(node, ast.If):
         return False
@@ -83,8 +87,13 @@ def _is_type_checking_guard(node: ast.AST) -> bool:
     return False
 
 
-def _collect_mutation_sites(tree: ast.AST) -> tuple[list[dict[str, Any]], int]:
-    """Collect AST mutation sites, filtering dead/equivalent guards (__main__, TYPE_CHECKING, CLI default bools)."""
+def _collect_mutation_sites(tree: ast.AST, extended: bool = False) -> tuple[list[dict[str, Any]], int]:
+    """Collect AST mutation sites, filtering dead/equivalent guards (__main__, TYPE_CHECKING, CLI default bools).
+
+    With ``extended``, integer constants also get a +1 and a -1 mutant (off-by-one bounds, default
+    arguments) and ``not x`` gets a mutant that drops the ``not``. Site ids follow the same traversal
+    order as ``_apply_mutation``.
+    """
     sites: list[dict[str, Any]] = []
     filtered = 0
     idx = 0
@@ -106,6 +115,13 @@ def _collect_mutation_sites(tree: ast.AST) -> tuple[list[dict[str, Any]], int]:
         elif isinstance(node, ast.Constant) and isinstance(node.value, bool):
             sites.append({"id": idx, "kind": "bool", "line": lno, "in_func": in_func, "from": str(node.value), "to": str(not node.value)})
             idx += 1
+        elif extended and _is_int_const(node):
+            for d in (1, -1):
+                sites.append({"id": idx, "kind": "const", "line": lno, "in_func": in_func, "from": str(node.value), "to": str(node.value + d)})
+                idx += 1
+        elif extended and isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            sites.append({"id": idx, "kind": "not", "line": lno, "in_func": in_func, "from": "not", "to": "(dropped)"})
+            idx += 1
         elif isinstance(node, ast.BinOp) and type(node.op) in BINOP_SWAPS:
             sites.append({"id": idx, "kind": "binop", "line": lno, "in_func": in_func, "from": type(node.op).__name__, "to": BINOP_SWAPS[type(node.op)].__name__})
             idx += 1
@@ -118,7 +134,7 @@ def _collect_mutation_sites(tree: ast.AST) -> tuple[list[dict[str, Any]], int]:
     return sites, filtered
 
 
-def _apply_mutation(tree: ast.AST, target_id: int) -> ast.AST:
+def _apply_mutation(tree: ast.AST, target_id: int, extended: bool = False) -> ast.AST:
     cloned = copy.deepcopy(tree)
     idx = 0
     done = False
@@ -139,6 +155,19 @@ def _apply_mutation(tree: ast.AST, target_id: int) -> ast.AST:
         elif isinstance(node, ast.Constant) and isinstance(node.value, bool):
             if idx == target_id:
                 node.value = not node.value
+                done = True
+                return
+            idx += 1
+        elif extended and _is_int_const(node):
+            for d in (1, -1):
+                if idx == target_id:
+                    node.value = node.value + d
+                    done = True
+                    return
+                idx += 1
+        elif extended and isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            if idx == target_id:
+                node.op = ast.UAdd()  # `not x` -> `+x`: same truthiness as x for bools and numbers
                 done = True
                 return
             idx += 1
@@ -223,6 +252,7 @@ def run_mutant_smoke(
     timeout: float = 20.0,
     equivalent: dict[int, str] | None = None,
     timeouts_count_as_killed: bool = False,
+    extended_operators: bool = False,
 ) -> dict[str, Any]:
     equivalent = equivalent or {}
     src_abs = (root / source_rel).resolve()
@@ -231,7 +261,7 @@ def run_mutant_smoke(
 
     src_text = src_abs.read_text(encoding="utf-8")
     tree = ast.parse(src_text, filename=str(src_abs))
-    sites, filtered_dead = _collect_mutation_sites(tree)
+    sites, filtered_dead = _collect_mutation_sites(tree, extended_operators)
     if not sites:
         return {"status": "ERROR", "exit_code": 4, "message": f"No mutable operators found in {source_rel}"}
 
@@ -256,7 +286,7 @@ def run_mutant_smoke(
         src_lines = src_text.splitlines()
 
         for site in selected:
-            mutated_tree = _apply_mutation(tree, site["id"])
+            mutated_tree = _apply_mutation(tree, site["id"], extended_operators)
             ast.fix_missing_locations(mutated_tree)
             sandbox_src.write_text(ast.unparse(mutated_tree) + "\n", encoding="utf-8")
             rc, _, was_timeout = _run_test_cmd(test_cmd, sandbox, timeout)
@@ -306,6 +336,10 @@ def run_mutant_smoke(
         "status": "PASS" if ok else "FAIL",
         "exit_code": 0 if ok else 1,
         "source": source_rel.as_posix(),
+        "operators": "extended" if extended_operators else "basic",
+        "mutation_sites_total": len(sites),
+        # Sites inside functions are preferred; module-level sites are tested only when no function has any.
+        "mutation_sites_pool": len([x for x in sites if x.get("in_func")]) or len(sites),
         "mutants_tested": tested,
         "mutants_killed": killed,
         "mutants_timed_out": timed_out,
@@ -340,6 +374,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--timeouts-count-as-killed", action="store_true",
         help="Count TIMEOUT mutants as killed (only when a hang is the expected failure mode).",
+    )
+    p.add_argument(
+        "--extended-operators", action="store_true",
+        help="Also mutate integer constants by +1 and -1 (off-by-one bounds, default arguments) and drop `not`. "
+             "Roughly doubles the mutant count; use with a --max-mutants that covers every site.",
     )
     p.add_argument("--json", action="store_true", help="Emit structured JSON to stdout.")
     return p
@@ -386,6 +425,7 @@ def main(argv: list[str] | None = None) -> int:
         timeout=args.timeout,
         equivalent=equivalent,
         timeouts_count_as_killed=args.timeouts_count_as_killed,
+        extended_operators=args.extended_operators,
     )
     if args.json:
         print(json.dumps(res, indent=2, ensure_ascii=False))

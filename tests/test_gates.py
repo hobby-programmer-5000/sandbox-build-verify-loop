@@ -307,6 +307,37 @@ class TestV21Hardening(unittest.TestCase):
             self.assertEqual(r.returncode, 13)
             self.assertEqual(json.loads(r.stdout)["decision"], "TEST_TAMPERING_DETECTED")
 
+    def test_loop_guard_new_run_restarts_iterations_and_keeps_locks(self) -> None:
+        # A ledger carried across pipeline runs (to keep the test locks) used to keep counting:
+        # iteration 10 of max 5 still passed. `new-run` restarts the count and keeps the baseline.
+        with tempfile.TemporaryDirectory() as td:
+            proj = pathlib.Path(td) / "proj"
+            (proj / "tests").mkdir(parents=True)
+            (proj / "tests" / "test_a.py").write_text("def test_a():\n    assert 1 + 1 == 2\n", encoding="utf-8")
+            ledger = pathlib.Path(td) / "ledger.json"
+            self.assertEqual(_py(str(LOOP_GUARD), "init", "--root", str(proj), "--state", str(ledger), "--max-iterations", "2").returncode, 0)
+            for _ in range(3):
+                r = _py(str(LOOP_GUARD), "record", "--state", str(ledger), "--passed", "unit,static")
+            third = json.loads(r.stdout)
+            self.assertEqual((third["iteration"], third["decision"]), (3, "VERIFIED_PASS"))
+            self.assertIn("past the cap", json.dumps(third))
+            self.assertEqual(_py(str(LOOP_GUARD), "new-run", "--state", str(ledger), "--reason", " ").returncode, 4)
+            nr = _py(str(LOOP_GUARD), "new-run", "--state", str(ledger), "--reason", "review reopened build")
+            self.assertEqual(nr.returncode, 0, nr.stdout + nr.stderr)
+            self.assertEqual(json.loads(nr.stdout)["run"], 2)
+            r1 = json.loads(_py(str(LOOP_GUARD), "record", "--state", str(ledger), "--passed", "unit,static").stdout)
+            self.assertEqual((r1["run"], r1["iteration"]), (2, 1))
+            self.assertFalse("past the cap" in json.dumps(r1))
+            # A check that passed in run 1 and fails now is still a regression.
+            rg = _py(str(LOOP_GUARD), "record", "--state", str(ledger), "--passed", "static", "--failed", "unit")
+            self.assertEqual(rg.returncode, 12, rg.stdout)
+            # The test locks survive the new run.
+            (proj / "tests" / "test_a.py").write_text("def test_a():\n    assert True\n", encoding="utf-8")
+            rt = _py(str(LOOP_GUARD), "record", "--state", str(ledger), "--passed", "unit,static")
+            self.assertEqual(rt.returncode, 13, rt.stdout)
+            st = json.loads(_py(str(LOOP_GUARD), "status", "--state", str(ledger)).stdout)
+            self.assertEqual((st["run"], st["previous_runs"]), (2, 1))
+
     def test_mutant_smoke_passes_on_real_tests_and_fails_on_tautological_tests(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             proj = pathlib.Path(td) / "proj"
@@ -347,6 +378,51 @@ class TestV21Hardening(unittest.TestCase):
             )
             self.assertEqual(rb.returncode, 1, rb.stdout + rb.stderr)
             self.assertEqual(json.loads(rb.stdout)["mutants_killed"], 0)
+
+    def test_mutant_smoke_extended_operators_catch_off_by_one_and_dropped_not(self) -> None:
+        # A suite that never probes the upper bound or the default argument: the basic operator set
+        # (comparison swaps, +/- swaps, bool flips) cannot tell, the extended one (int constants +/-1,
+        # dropped `not`) can. Found by a clean-room review of the loop-engineering 2026-12 experiments.
+        with tempfile.TemporaryDirectory() as td:
+            proj = pathlib.Path(td) / "proj"
+            proj.mkdir()
+            (proj / "blk.py").write_text(
+                "def in_block(c: int, lo: int) -> bool:\n"
+                "    return lo <= c and c < lo + 588 - 0\n"
+                "def take(n: int = 1) -> int:\n"
+                "    return n\n"
+                "def ok(x: float) -> bool:\n"
+                "    if type(x) is float:\n"
+                "        return x == x\n"
+                "    if not x == x:\n"
+                "        return False\n"
+                "    return True\n",
+                encoding="utf-8",
+            )
+            (proj / "test_blk.py").write_text(
+                "import unittest, blk\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_some(self):\n"
+                "        self.assertTrue(blk.in_block(100, 100))\n"
+                "        self.assertFalse(blk.in_block(99, 100))\n"
+                "        self.assertFalse(blk.in_block(100 + 588 + 5, 100))\n"
+                "        self.assertEqual(blk.take(3), 3)\n"
+                "        self.assertTrue(blk.ok(1.0))\n",
+                encoding="utf-8",
+            )
+            base = ["--root", str(proj), "--source", "blk.py", "--test-cmd", "python -m unittest test_blk.py",
+                    "--max-mutants", "100", "--json"]
+            basic = json.loads(_py(str(MUTANT_SMOKE), *base).stdout)
+            self.assertEqual(basic["operators"], "basic")
+            self.assertFalse(any(r["kind"] in ("const", "not") for r in basic["results"]))
+            self.assertEqual(basic["mutation_sites_pool"], basic["mutants_tested"])
+            ext = json.loads(_py(str(MUTANT_SMOKE), *base, "--extended-operators").stdout)
+            self.assertEqual(ext["operators"], "extended")
+            survived = {(r["kind"], r["line"], r["to"]) for r in ext["results"] if r["result"] == "SURVIVED"}
+            self.assertIn(("const", 2, "589"), survived)   # upper bound + 1 is never probed
+            self.assertIn(("const", 3, "2"), survived)     # default n=1 is never used
+            self.assertIn(("not", 8, "(dropped)"), survived)  # the non-float path is never taken
+            self.assertGreater(ext["mutants_tested"], basic["mutants_tested"])
 
     def test_mutant_smoke_separates_timeouts_and_declared_equivalents(self) -> None:
         with tempfile.TemporaryDirectory() as td:

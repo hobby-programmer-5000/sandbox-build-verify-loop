@@ -334,7 +334,8 @@ def cmd_record(args: argparse.Namespace) -> int:
 
     # 2. Monotonic pass-set regression check
     history: list[dict[str, Any]] = ledger["iterations"]
-    prev_ever_passed: set[str] = set()
+    # Checks that passed in earlier runs of the same ledger (see `new-run`) stay in the baseline.
+    prev_ever_passed: set[str] = set(ledger.get("carried_passed", []))
     for prev in history:
         prev_ever_passed.update(prev.get("passed", []))
     regressions = sorted(prev_ever_passed.intersection(failed))
@@ -387,6 +388,11 @@ def cmd_record(args: argparse.Namespace) -> int:
 
     iteration = args.iteration if args.iteration is not None else (len(history) + 1)
     max_iter = ledger.get("max_iterations", 5)
+    if iteration > max_iter:
+        scope_warnings.append(
+            f"Iteration {iteration} is past the cap ({max_iter}) of run {ledger.get('run', 1)}; "
+            "a pass here is over budget. Start a new run with `new-run` only for a new pipeline run."
+        )
 
     # Decide exit code & verdict (priority: tampering > regression > proxy_divergence > diff_cap > pass > oscillation > identical > budget > continue)
     exit_code = 0
@@ -427,6 +433,7 @@ def cmd_record(args: argparse.Namespace) -> int:
         next_action = f"Reached iteration cap ({max_iter}). Stop patching and report unresolved failures transparently."
 
     entry = {
+        "run": ledger.get("run", 1),
         "iteration": iteration,
         "passed": passed,
         "failed": failed,
@@ -456,6 +463,47 @@ def cmd_record(args: argparse.Namespace) -> int:
     return exit_code
 
 
+def cmd_new_run(args: argparse.Namespace) -> int:
+    """Start a new pipeline run on the same ledger: the iteration count restarts at 1.
+
+    The locked test hashes, the root and the cap are kept. The finished run's iterations move to
+    ``previous_runs``, and every check that ever passed stays in the regression baseline.
+    """
+    state_path = pathlib.Path(args.state) if args.state else _default_state_path()
+    if not state_path.exists():
+        print(json.dumps({"status": "ERROR", "exit_code": 4, "message": f"Ledger not found: {state_path}"}))
+        return 4
+    if not args.reason.strip():
+        print(json.dumps({"status": "ERROR", "exit_code": 4, "message": "--reason must say why a new run starts."}))
+        return 4
+    ledger = json.loads(state_path.read_text(encoding="utf-8"))
+    run = ledger.get("run", 1)
+    history = ledger.get("iterations", [])
+    carried = set(ledger.get("carried_passed", []))
+    for it in history:
+        carried.update(it.get("passed", []))
+    ledger.setdefault("previous_runs", []).append({
+        "run": run,
+        "iterations": history,
+        "last_decision": history[-1]["decision"] if history else "INITIALIZED",
+        "next_run_reason": args.reason,
+    })
+    ledger["run"] = run + 1
+    ledger["carried_passed"] = sorted(carried)
+    ledger["iterations"] = []
+    state_path.write_text(json.dumps(ledger, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(json.dumps({
+        "status": "NEW_RUN",
+        "exit_code": 0,
+        "run": run + 1,
+        "previous_run_iterations": len(history),
+        "carried_passed_checks": len(carried),
+        "locked_test_files": len(ledger.get("baseline_tests", {})),
+        "max_iterations": ledger.get("max_iterations", 5),
+    }, indent=2, ensure_ascii=False))
+    return 0
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     state_path = pathlib.Path(args.state) if args.state else _default_state_path()
     if not state_path.exists():
@@ -466,6 +514,8 @@ def cmd_status(args: argparse.Namespace) -> int:
         "status": "OK",
         "exit_code": 0,
         "max_iterations": ledger.get("max_iterations", 5),
+        "run": ledger.get("run", 1),
+        "previous_runs": len(ledger.get("previous_runs", [])),
         "locked_test_files": len(ledger.get("baseline_tests", {})),
         "completed_iterations": len(ledger.get("iterations", [])),
         "last_decision": ledger["iterations"][-1]["decision"] if ledger.get("iterations") else "INITIALIZED",
@@ -509,6 +559,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Explicitly allow legitimate spec-driven test updates and refresh baseline hashes.",
     )
 
+    p_new = sub.add_parser(
+        "new-run",
+        help="Start a new pipeline run on this ledger: keep the test locks, restart the iteration count at 1.",
+    )
+    p_new.add_argument("--state", help="Path to ledger JSON.")
+    p_new.add_argument("--reason", required=True, help="Why a new run starts (e.g. the review that reopened the stage).")
+
     p_stat = sub.add_parser("status", help="Inspect current ledger history and last verdict.")
     p_stat.add_argument("--state", help="Path to ledger JSON.")
     return p
@@ -520,6 +577,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_init(args)
     if args.command == "record":
         return cmd_record(args)
+    if args.command == "new-run":
+        return cmd_new_run(args)
     if args.command == "status":
         return cmd_status(args)
     return 4
