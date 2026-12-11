@@ -20,7 +20,9 @@ Exit codes:
   0  Killed >= --min-killed mutant(s) (test suite is fault-sensitive)
   1  Killed < --min-killed mutants (tautological or over-mocked test suite detected)
   2  Baseline test command failed before any mutation
-  4  Invalid arguments, missing path, or no mutable operators found
+  4  Invalid arguments, missing path, a --source outside --root, a source that does not parse, a test command
+     that cannot be started (incl. a Windows .cmd/.bat launcher whose path or arguments hold cmd.exe
+     metacharacters & | < > ^ %), or no mutable operators found (always with a JSON error under --json)
 """
 from __future__ import annotations
 
@@ -167,7 +169,9 @@ def _apply_mutation(tree: ast.AST, target_id: int, extended: bool = False) -> as
                 idx += 1
         elif extended and isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
             if idx == target_id:
-                node.op = ast.UAdd()  # `not x` -> `+x`: same truthiness as x for bools and numbers
+                # `not x` -> `not not x`, i.e. bool(x): the dropped-not mutant for any operand type. (`+x` raised
+                # TypeError for str/list/None, so any test that merely ran the code "killed" it.)
+                node.operand = ast.UnaryOp(op=ast.Not(), operand=node.operand)
                 done = True
                 return
             idx += 1
@@ -210,8 +214,30 @@ def _kill_tree(pid: int) -> None:
                 pass
 
 
+# cmd.exe re-parses the command line of a .cmd/.bat file, so these characters in an argument (or in the launcher's
+# own path, which is passed unquoted when it has no spaces) would run commands or redirect output (the "BatBadBut" class); `%` cannot be escaped reliably at all.
+CMD_METACHARS = frozenset("&|<>^%\r\n")
+
+
+def _resolve_program(cmd: list[str]) -> list[str]:
+    """On Windows, resolve cmd[0] through PATH/PATHEXT so .cmd/.bat launchers (npm, npx, pytest.cmd) start.
+    Raises ValueError when such a launcher's path or arguments hold cmd.exe metacharacters (& | < > ^ %)."""
+    if os.name == "nt" and cmd and not os.path.dirname(cmd[0]):
+        found = shutil.which(cmd[0])
+        if found:
+            cmd = [found, *cmd[1:]]
+    if os.name == "nt" and cmd and cmd[0].lower().endswith((".cmd", ".bat")):
+        unsafe = [a for a in cmd if CMD_METACHARS.intersection(a)]
+        if unsafe:
+            raise ValueError(
+                f"launcher path or arguments {unsafe} contain cmd.exe metacharacters (& | < > ^ %), which the .cmd/.bat launcher "
+                f"{os.path.basename(cmd[0])!r} would execute or mangle; call the underlying program directly"
+            )
+    return cmd
+
+
 def _run_test_cmd(cmd: list[str], cwd: pathlib.Path, timeout: float) -> tuple[int, str, bool]:
-    """Run the test command; returns (returncode, short message, timed_out)."""
+    """Run the test command; returns (returncode, short message, timed_out). Raises OSError if it cannot start."""
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
@@ -229,7 +255,7 @@ def _run_test_cmd(cmd: list[str], cwd: pathlib.Path, timeout: float) -> tuple[in
         kwargs["start_new_session"] = True
     else:
         kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-    proc = subprocess.Popen(cmd, **kwargs)
+    proc = subprocess.Popen(_resolve_program(cmd), **kwargs)
     try:
         stdout, stderr = proc.communicate(timeout=timeout)
         return int(proc.returncode), (stderr or stdout).strip()[:240], False
@@ -255,12 +281,23 @@ def run_mutant_smoke(
     extended_operators: bool = False,
 ) -> dict[str, Any]:
     equivalent = equivalent or {}
-    src_abs = (root / source_rel).resolve()
-    if not src_abs.exists():
+    root = root.resolve()
+    src_abs = (root / source_rel).resolve()  # an absolute source_rel replaces root here
+    try:
+        # Mutants are written to the sandbox copy of this path, so the source must sit inside --root; an absolute
+        # path outside it would otherwise be written in place in the workspace.
+        source_rel = src_abs.relative_to(root)
+    except ValueError:
+        return {"status": "ERROR", "exit_code": 4, "message": f"Source file is outside --root: {src_abs} (root {root})"}
+    if not src_abs.is_file():
         return {"status": "ERROR", "exit_code": 4, "message": f"Source file not found: {src_abs}"}
 
-    src_text = src_abs.read_text(encoding="utf-8")
-    tree = ast.parse(src_text, filename=str(src_abs))
+    src_bytes = src_abs.read_bytes()
+    try:
+        src_text = src_bytes.decode("utf-8-sig")
+        tree = ast.parse(src_text, filename=str(src_abs))
+    except (SyntaxError, ValueError) as exc:  # UnicodeDecodeError is a ValueError
+        return {"status": "ERROR", "exit_code": 4, "message": f"Cannot parse {source_rel.as_posix()}: {type(exc).__name__}: {exc}"}
     sites, filtered_dead = _collect_mutation_sites(tree, extended_operators)
     if not sites:
         return {"status": "ERROR", "exit_code": 4, "message": f"No mutable operators found in {source_rel}"}
@@ -270,7 +307,10 @@ def run_mutant_smoke(
         shutil.copytree(root, sandbox, ignore=IGNORE_DIRS)
 
         # 1. Confirm baseline passes in isolated sandbox
-        base_rc, base_msg, _ = _run_test_cmd(test_cmd, sandbox, timeout)
+        try:
+            base_rc, base_msg, _ = _run_test_cmd(test_cmd, sandbox, timeout)
+        except (OSError, ValueError) as exc:
+            return {"status": "ERROR", "exit_code": 4, "message": f"Cannot start test command {test_cmd[0]!r}: {exc}"}
         if base_rc != 0:
             return {
                 "status": "BASELINE_FAILED",
@@ -288,7 +328,7 @@ def run_mutant_smoke(
         for site in selected:
             mutated_tree = _apply_mutation(tree, site["id"], extended_operators)
             ast.fix_missing_locations(mutated_tree)
-            sandbox_src.write_text(ast.unparse(mutated_tree) + "\n", encoding="utf-8")
+            sandbox_src.write_bytes((ast.unparse(mutated_tree) + "\n").encode("utf-8"))
             rc, _, was_timeout = _run_test_cmd(test_cmd, sandbox, timeout)
             entry: dict[str, Any] = {**site, "test_rc": rc}
             if was_timeout:
@@ -310,8 +350,8 @@ def run_mutant_smoke(
             if site["id"] in equivalent and entry["result"] != "EQUIVALENT":
                 entry["equivalence_annotation_unused"] = True
             results.append(entry)
-            # Restore original source before next mutant
-            sandbox_src.write_text(src_text, encoding="utf-8")
+            # Restore the original bytes before the next mutant (no newline translation, BOM kept)
+            sandbox_src.write_bytes(src_bytes)
 
     tested = len(results)
     base = tested - equiv
@@ -362,7 +402,10 @@ def build_parser() -> argparse.ArgumentParser:
         )
     )
     p.add_argument("--root", required=True, help="Project root directory to copy into isolated temp sandbox.")
-    p.add_argument("--source", required=True, help="Relative path (from --root) of Python source file to mutate.")
+    p.add_argument(
+        "--source", required=True,
+        help="Python source file to mutate: a path relative to --root, or an absolute path inside --root.",
+    )
     p.add_argument("--test-cmd", required=True, help="Test command string to execute inside sandbox (e.g., 'python -m unittest').")
     p.add_argument("--max-mutants", type=int, default=5, help="Max mutants to test (default: 5).")
     p.add_argument("--min-killed", type=int, default=1, help="Minimum mutants that must be killed (default: 1).")

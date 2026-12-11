@@ -10,7 +10,7 @@ Windows PowerShell, Linux, and macOS:
 
 Exit codes:
   0  Success
-  4  Invalid usage
+  4  Invalid usage, or (Windows) a .cmd/.bat launcher whose path or arguments hold cmd.exe metacharacters (& | < > ^ %)
   5  Timeout or target unreachable
   N  Child process exit code (for `run`)
 """
@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -62,7 +63,9 @@ def cmd_browser_flags(args: argparse.Namespace) -> int:
     flags = [
         "--headless=new",
         "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
-        "--proxy-bypass-list=<-loopback>",
+        # Chromium already bypasses the proxy for loopback; list the hosts explicitly. Never `<-loopback>`: that token
+        # REMOVES the implicit loopback bypass and sends 127.0.0.1 traffic to a configured proxy.
+        "--proxy-bypass-list=127.0.0.1;localhost",
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-background-networking",
@@ -105,6 +108,19 @@ def cmd_wait_http(args: argparse.Namespace) -> int:
     return 5
 
 
+# cmd.exe re-parses the command line of a .cmd/.bat file, so these characters in an argument (or in the launcher's
+# own path, which is passed unquoted when it has no spaces) would run commands or redirect output (the "BatBadBut" class); `%` cannot be escaped reliably at all.
+CMD_METACHARS = frozenset("&|<>^%\r\n")
+
+
+def cmd_metachar_args(cmd: list[str]) -> list[str]:
+    """Launcher path and arguments that cmd.exe would interpret when cmd[0] is a .cmd/.bat launcher on Windows
+    (else []). The path counts too: `C:\\R&D\\x.cmd` is split at `&` by cmd.exe."""
+    if os.name != "nt" or not cmd or not cmd[0].lower().endswith((".cmd", ".bat")):
+        return []
+    return [a for a in cmd if CMD_METACHARS.intersection(a)]
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     cmd = list(args.cmd)
     if cmd and cmd[0] == "--":
@@ -114,6 +130,21 @@ def cmd_run(args: argparse.Namespace) -> int:
         return 4
     if cmd[0] in {"python", "python3"}:
         cmd[0] = sys.executable
+    elif os.name == "nt" and not os.path.dirname(cmd[0]):
+        # Popen does not apply PATHEXT: resolve .cmd/.bat launchers (npm, npx, pnpm, yarn, tsc, vite) like the shell.
+        found = shutil.which(cmd[0])
+        if found:
+            cmd[0] = found
+    unsafe = cmd_metachar_args(cmd)
+    if unsafe:
+        msg = (f"Refusing to run {os.path.basename(cmd[0])!r}: launcher path or arguments {unsafe} contain cmd.exe metacharacters "
+               "(& | < > ^ %), which a .cmd/.bat launcher would execute or mangle. Call the underlying program "
+               "directly (for example `node <script>`), or drop those characters.")
+        if args.json:
+            print(json.dumps({"status": "ERROR", "exit_code": 4, "message": msg}, indent=2, ensure_ascii=False))
+        else:
+            print(f"[ERROR] {msg}", file=sys.stderr)
+        return 4
 
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"

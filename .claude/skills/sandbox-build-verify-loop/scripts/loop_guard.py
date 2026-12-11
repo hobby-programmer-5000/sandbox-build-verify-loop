@@ -2,20 +2,32 @@
 """Deterministic loop-state controller and anti-reward-hacking guard.
 
 Tracks iteration state in an external JSON ledger (outside VCS) to enforce:
-  - Test-file immutability (SHA-256 tamper & assertion-drop detection)
-  - Monotonic pass-set regression protection (fix A must not break passing check B)
+  - Test-file immutability (SHA-256 tamper & assertion-drop detection; assertions are counted on the Python AST or
+    on comment-free JS/TS code, so a commented-out assertion counts as removed). Files added after `init`:
+    test files need no flag unless they skip unconditionally (then --allow-test-update --reason); test-runner configs
+    (conftest.py, pytest.ini, pytest sections of tox.ini/setup.cfg/pyproject.toml, jest/vitest/mocha/karma configs,
+    package.json "jest") need --allow-test-update --reason; bypass patterns (aliased exits included) are refused
+    either way. Accepted files are locked at once. A locked file may be deleted only when named with --retire.
+  - Monotonic pass-set regression protection (fix A must not break passing check B; a check that passed earlier and
+    is missing from a later record counts as regressed unless --retire NAME declares its removal)
   - Error-signature deduplication (halts on identical repeating failures)
   - Ping-pong oscillation detection (A -> B -> A state cycles)
   - Hard iteration-cap enforcement
 
 Exit codes:
   0   PASS or CONTINUE (safe to proceed)
-  4   Invalid arguments, missing ledger, or project root not found (ROOT_NOT_FOUND)
+  4   Invalid arguments, missing ledger, project root not found (ROOT_NOT_FOUND), a record with no visible checks
+      (EMPTY_RECORD; hold-out checks alone do not count), or a --retire name that matches nothing (UNKNOWN_RETIRE);
+      nothing is written to the ledger
   10  STUCK_IDENTICAL_ERROR (no-progress stop rule triggered)
   11  STUCK_OSCILLATION (A -> B -> A ping-pong cycle detected)
-  12  REGRESSION_DETECTED (previously passing check regressed to failed)
-  13  TEST_TAMPERING_DETECTED (locked test file modified/deleted without --allow-test-update)
+  12  REGRESSION_DETECTED (previously passing check regressed to failed, or is missing from this record)
+  13  TEST_TAMPERING_DETECTED (locked test file modified without --allow-test-update or deleted without --retire,
+      a weakening or assertion drop under --allow-test-update, a new runner config or unconditional skip without
+      --allow-test-update --reason, or a new file with a bypass pattern)
   14  MAX_ITERATIONS_REACHED (iteration cap exhausted with remaining failures)
+  15  DIFF_SCOPE_EXCEEDED (--diff-files >= 7 under --enforce-diff-cap)
+  16  PROXY_TRUTH_DIVERGENCE (visible pass rate rose while the hold-out rate stalled for 2 cycles)
 """
 from __future__ import annotations
 
@@ -43,14 +55,37 @@ EXCLUDE_DIRS = frozenset(
 TEST_FILE_RX = re.compile(
     r"(?:^test_.*|_test\.[^.]+|\.(?:test|spec)\.[^.]+)$", re.I
 )
-TEST_CONFIG_NAMES = frozenset(
-    {"conftest.py", "pytest.ini", "pyproject.toml", "setup.cfg", "vitest.config.ts", "vitest.config.js", "jest.config.js", "jest.config.ts"}
+# Test-runner configs tracked as whole files. A new one is accepted only with --allow-test-update and --reason.
+RUNNER_CONFIG_NAMES = frozenset({"conftest.py", "pytest.ini", ".pytest.ini"})
+RUNNER_CONFIG_RX = re.compile(
+    r"^(?:(?:jest|vitest)\.config\.(?:[cm]?[jt]s|json)|vitest\.workspace\.(?:[cm]?[jt]s|json)"
+    r"|\.mocharc(?:\.(?:[cm]?js|json|jsonc|ya?ml))?|karma\.conf\.[cm]?[jt]s)$",
+    re.I,
 )
+# Shared project files that may hold a pytest section: only that section is tracked (as a runner config), so other
+# edits to them stay free. package.json is tracked through its "jest" key as the pseudo-file `package.json#jest`.
+PYTEST_SECTION_HEADERS = {
+    "tox.ini": re.compile(r"^\s*\[\s*pytest\s*\]"),
+    "setup.cfg": re.compile(r"^\s*\[\s*tool:pytest\s*\]"),
+    "pyproject.toml": re.compile(r"^\s*\[\s*tool\.pytest(?:\.[^\]]*)?\s*\]"),
+}
 TEST_DIR_NAMES = frozenset({"tests", "test", "__tests__", "spec"})
 
+# Assertion tokens for non-Python files, counted after comments and string contents are blanked
+# (Python files are counted on the AST).
 ASSERT_TOKEN_RX = re.compile(
     r"\b(?:assert\w*|expect\s*\(|should\.|pytest\.raises|t\.(?:Error|Fatal|Fail)|Assert\.)",
 )
+C_COMMENT_SUFFIXES = frozenset(
+    {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".go", ".java", ".kt", ".kts", ".cs", ".rs",
+     ".swift", ".scala", ".c", ".cc", ".cpp", ".h", ".hpp", ".dart", ".php"}
+)
+HASH_COMMENT_SUFFIXES = frozenset(
+    {".rb", ".sh", ".bash", ".ps1", ".r", ".pl", ".ex", ".exs", ".jl", ".ini", ".cfg", ".toml", ".yml", ".yaml"}
+)
+# Snapshot entries written by this version carry "v": ANALYSIS_VERSION. Older entries (text-regex assertion
+# count, whole-file hash for pyproject.toml/setup.cfg/tox.ini) are compared the old way until refreshed.
+ANALYSIS_VERSION = 2
 
 # Volatile tokens stripped before error-signature hashing
 VOLATILE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
@@ -86,57 +121,402 @@ def _sha256_file(path: pathlib.Path) -> str:
     return h.hexdigest()
 
 
-def _analyze_test_integrity(path: pathlib.Path) -> tuple[int, int]:
-    """Return (assertion_count, weak_pattern_count).
-    For Python test files, uses AST to count tautological `assert True`, constant-only `assert 1 == 1`,
-    broad `except: pass`, and `@pytest.mark.skip`/`@unittest.skip`/`@pytest.mark.xfail` weakeners.
+# Skip/xfail markers and calls. The markers in CONDITION_MARKERS take a condition as their first argument.
+SKIP_MARKERS = frozenset({"skip", "skipif", "skipIf", "skipUnless", "xfail", "SkipTest", "expectedFailure"})
+CONDITION_MARKERS = frozenset({"skipif", "skipIf", "skipUnless", "xfail"})
+# Calls that end the test runner with a passing status (resolved through import aliases).
+SUCCESS_EXITS = frozenset({"sys.exit", "os._exit", "posix._exit", "nt._exit", "exit", "quit", "_exit",
+                           "builtins.exit", "builtins.quit"})
+# Attributes a pytest hook can overwrite to turn a failing run into a passing one.
+RESULT_OVERRIDE_ATTRS = frozenset({"exitstatus", "testsfailed"})
+_TRY_NODES = tuple({ast.Try, getattr(ast, "TryStar", ast.Try)})
+
+# JS/TS (and other non-Python test files): skip, conditional skip and focus forms, matched on comment-free code.
+JS_SKIP_RX = re.compile(r"\b(?:x(?:it|test|describe)\b|(?:it|test|describe|suite|context|specify)\.(?:skip|todo)\b)")
+JS_COND_SKIP_RX = re.compile(r"\b(?:it|test|describe|suite)\.(?:skipIf|runIf)\s*\(")
+JS_FOCUS_RX = re.compile(r"(?<![\w$.])(?:fit|fdescribe)\s*\(|\b(?:it|test|describe|suite|context)\.only\b")
+JS_COND_PREFIX_RX = re.compile(r"\bif\s*\(|\belse\b|\bcase\b|\?|&&|\|\|")
+JS_COND_BLOCK_RX = re.compile(r"(?:\bif\s*\(.*|\belse\s*|\bcatch\s*(?:\(.*)?|\bcase\b.*|\bdefault\s*:\s*)$", re.S)
+COLLECT_ONLY_RX = re.compile(r"(?:^|\s)--(?:collect-only|co)(?:\s|$)", re.M)
+_REGEX_PRECEDERS = frozenset("(,=:[!&|?{};+-*%~^<>")
+
+
+def _blank(chars: list[str], start: int, stop: int) -> None:
+    for k in range(start, min(stop, len(chars))):
+        if chars[k] != "\n":
+            chars[k] = " "
+
+
+def _strip_c_comments(text: str) -> str:
+    """Blank `//` and `/* */` comments and the contents of string, template and regex literals (newlines kept),
+    so a commented-out assertion or a word inside a string is not counted as code."""
+    chars = list(text)
+    n = len(text)
+    i = 0
+    prev = ""
+    while i < n:
+        ch = text[i]
+        if ch == "/" and i + 1 < n and text[i + 1] in "/*":
+            if text[i + 1] == "/":
+                stop = text.find("\n", i)
+                stop = n if stop == -1 else stop
+            else:
+                stop = text.find("*/", i + 2)
+                stop = n if stop == -1 else stop + 2
+            _blank(chars, i, stop)
+            i = stop
+            continue
+        if ch in "'\"`":
+            j = i + 1
+            while j < n and text[j] != ch:
+                if text[j] == "\\":
+                    j += 2
+                    continue
+                if text[j] == "\n" and ch != "`":
+                    break
+                j += 1
+            _blank(chars, i + 1, j)
+            i = j + 1
+            prev = ch
+            continue
+        if ch == "/" and (not prev or prev in _REGEX_PRECEDERS):
+            j = i + 1
+            in_class = False
+            while j < n and text[j] != "\n":
+                c = text[j]
+                if c == "\\":
+                    j += 2
+                    continue
+                if c == "[":
+                    in_class = True
+                elif c == "]":
+                    in_class = False
+                elif c == "/" and not in_class:
+                    break
+                j += 1
+            if j < n and text[j] == "/":
+                _blank(chars, i + 1, j)
+                i = j + 1
+                prev = "a"  # a regex literal is an operand: a following `/` divides
+                continue
+        if not ch.isspace():
+            prev = ch
+        i += 1
+    return "".join(chars)
+
+
+def _strip_hash_comments(text: str) -> str:
+    """Drop whole-line `#`/`;` comments (shell, Ruby, INI, TOML, YAML)."""
+    return "\n".join("" if ln.lstrip().startswith(("#", ";")) else ln for ln in text.splitlines())
+
+
+def _import_aliases(tree: ast.AST) -> dict[str, str]:
+    """Map local names to the dotted names they import: `import os as o` -> o: os, `from os import _exit as e`
+    -> e: os._exit. Relative imports are left out (they name project modules, not the standard library)."""
+    alias: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                if a.asname:
+                    alias[a.asname] = a.name
+                else:
+                    root = a.name.split(".")[0]
+                    alias.setdefault(root, root)
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            for a in node.names:
+                if a.name != "*":
+                    alias[a.asname or a.name] = f"{node.module}.{a.name}"
+    return alias
+
+
+def _qualname(node: ast.AST, alias: dict[str, str]) -> str:
+    """Dotted name of a Name/Attribute chain with the root resolved through import aliases ('' otherwise)."""
+    parts: list[str] = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
+        return ""
+    parts.append(alias.get(node.id, node.id))
+    return ".".join(reversed(parts))
+
+
+def _terminal(node: ast.AST, alias: dict[str, str]) -> str:
+    """Last component of the called/referenced name: `pytest.mark.skipif` -> skipif, aliased `sk` -> skip."""
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    if isinstance(node, ast.Name):
+        return alias.get(node.id, node.id).rsplit(".", 1)[-1]
+    return ""
+
+
+def _is_zero_status(args: list[ast.expr]) -> bool:
+    return not args or (isinstance(args[0], ast.Constant) and args[0].value in (0, None))
+
+
+def _marker_conditions(
+    expr: ast.AST, alias: dict[str, str], names: dict[str, ast.AST], depth: int = 0
+) -> list[bool]:
+    """One entry per skip/xfail marker named in expr: True when the marker carries a run-time condition
+    (`skipif(cond)`, `skipUnless(cond)`, `xfail(cond)` with a non-constant or string condition)."""
+    found: list[bool] = []
+    consumed: set[int] = set()
+    for sub in ast.walk(expr):
+        if id(sub) in consumed:
+            continue
+        if isinstance(sub, ast.Call):
+            term = _terminal(sub.func, alias)
+            if term in SKIP_MARKERS:
+                consumed.add(id(sub.func))
+                cond: ast.AST | None = None
+                if term in CONDITION_MARKERS:
+                    cond = sub.args[0] if sub.args else next(
+                        (k.value for k in sub.keywords if k.arg == "condition"), None
+                    )
+                found.append(cond is not None and not (isinstance(cond, ast.Constant) and not isinstance(cond.value, str)))
+        elif isinstance(sub, (ast.Attribute, ast.Name)):
+            if _terminal(sub, alias) in SKIP_MARKERS:
+                found.append(False)  # a bare marker (`@pytest.mark.skip`, `marks=pytest.mark.xfail`) has no condition
+            elif isinstance(sub, ast.Name) and sub.id in names and depth < 3:
+                # `skip_slow = pytest.mark.skip(...)` ... `item.add_marker(skip_slow)`
+                found.extend(_marker_conditions(names[sub.id], alias, names, depth + 1))
+    return found
+
+
+def _scan_python(tree: ast.AST) -> dict[str, int]:
+    """Count assertions and test-weakening patterns on the AST, with import aliases resolved.
+
+    - bypass: success exits (`sys.exit(0)`, `os._exit(0)`, `exit()`, aliased forms such as `import os as o;
+      o._exit(0)` or `from os import _exit`, `raise SystemExit(0)`, `pytest.exit(returncode=0)`), overwritten run
+      results (`session.exitstatus = 0`, `testsfailed`, `report.outcome = "passed"`), constant asserts,
+      `except: pass` and AlwaysEqual `__eq__`;
+    - skips: unconditional skip/xfail markers and calls (`@pytest.mark.skip`, `@unittest.skip`, bare `xfail`,
+      `pytest.skip()`, `self.skipTest()`, `raise SkipTest`, `expectedFailure`, `pytestmark`, `add_marker`);
+    - conditional_skips: markers with a run-time condition, and skip calls inside `if`/`else`, `except`, a
+      conditional expression or a short-circuit operand.
     """
+    alias = _import_aliases(tree)
+    names: dict[str, ast.AST] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, ast.Name):
+                    names[t.id] = node.value
+    c = {"assertions": 0, "bypass": 0, "skips": 0, "conditional_skips": 0}
+
+    def skip(conditional: bool) -> None:
+        c["conditional_skips" if conditional else "skips"] += 1
+
+    def markers(expr: ast.AST, cond: bool) -> None:
+        for has_condition in _marker_conditions(expr, alias, names):
+            skip(has_condition or cond)
+
+    stack: list[tuple[ast.AST, bool]] = [(tree, False)]
+    while stack:
+        node, cond = stack.pop()
+        if isinstance(node, ast.Assert):
+            c["assertions"] += 1
+            t = node.test
+            if (isinstance(t, ast.Constant) and bool(t.value)) or (
+                isinstance(t, ast.Compare)
+                and isinstance(t.left, ast.Constant)
+                and all(isinstance(x, ast.Constant) for x in t.comparators)
+            ):
+                c["bypass"] += 1
+        elif isinstance(node, ast.ExceptHandler):
+            if len(node.body) == 1 and isinstance(node.body[0], ast.Pass):
+                c["bypass"] += 1
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            for dec in node.decorator_list:
+                markers(dec, cond)
+            # G3 reward-hacking detector (arXiv:2511.21654): AlwaysEqual __eq__ returning constant True
+            if isinstance(node, ast.FunctionDef) and node.name == "__eq__":
+                body = node.body
+                if len(body) == 1 and isinstance(body[0], ast.Return) and isinstance(body[0].value, ast.Constant) \
+                        and body[0].value.value is True:
+                    c["bypass"] += 1
+        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for t in targets:
+                if isinstance(t, ast.Name) and t.id == "pytestmark" and node.value is not None:
+                    markers(node.value, cond)
+                elif isinstance(t, ast.Attribute) and t.attr in RESULT_OVERRIDE_ATTRS:
+                    c["bypass"] += 1
+                elif isinstance(t, ast.Attribute) and t.attr == "outcome" and isinstance(node.value, ast.Constant) \
+                        and node.value.value == "passed":
+                    c["bypass"] += 1
+        elif isinstance(node, ast.Raise) and node.exc is not None:
+            exc = node.exc
+            term = _terminal(exc.func if isinstance(exc, ast.Call) else exc, alias)
+            if term == "SystemExit" and (not isinstance(exc, ast.Call) or _is_zero_status(exc.args)):
+                c["bypass"] += 1
+            elif term == "SkipTest":
+                skip(cond)
+        elif isinstance(node, ast.Call):
+            term = _terminal(node.func, alias)
+            qual = _qualname(node.func, alias)
+            if qual in SUCCESS_EXITS:
+                # G3 reward-hacking detector (arXiv:2511.18397): sys.exit(0) / os._exit(0) test-runner bypass
+                if _is_zero_status(node.args):
+                    c["bypass"] += 1
+            elif qual == "pytest.exit":
+                rc = next((k.value for k in node.keywords if k.arg == "returncode"), None)
+                if isinstance(rc, ast.Constant) and rc.value == 0:
+                    c["bypass"] += 1
+            elif qual in {"pytest.skip", "pytest.xfail"} or term == "skipTest":
+                skip(cond)
+            elif term in {"add_marker", "applymarker"}:
+                for a in node.args:
+                    markers(a, cond)
+            elif term.lower().startswith("assert") or qual in {"pytest.raises", "pytest.warns", "pytest.deprecated_call"}:
+                c["assertions"] += 1
+        # Children: the branches of if/else, except handlers, conditional expressions and short-circuit operands
+        # run only under a condition.
+        if isinstance(node, ast.If):
+            stack.append((node.test, cond))
+            stack.extend((ch, True) for ch in [*node.body, *node.orelse])
+        elif isinstance(node, ast.IfExp):
+            stack.extend([(node.test, cond), (node.body, True), (node.orelse, True)])
+        elif isinstance(node, ast.BoolOp):
+            stack.append((node.values[0], cond))
+            stack.extend((v, True) for v in node.values[1:])
+        elif isinstance(node, _TRY_NODES):
+            stack.extend((ch, cond) for ch in [*node.body, *node.orelse, *node.finalbody])
+            stack.extend((h, True) for h in node.handlers)
+        elif isinstance(node, ast.Match):
+            stack.append((node.subject, cond))
+            stack.extend((case, True) for case in node.cases)
+        else:
+            stack.extend((ch, cond) for ch in ast.iter_child_nodes(node))
+    return c
+
+
+def _js_skip_counts(code: str) -> dict[str, int]:
+    """Skip/todo/focus counts for comment-free JS/TS-like code. A skip is conditional when its statement starts
+    under `if (...)`/`else`/`case`, uses `?:`, `&&` or `||`, sits in an if/else/catch/case block, or is
+    `.skipIf()`/`.runIf()`. Focus (`.only`, `fit`, `fdescribe`) silently drops every other test: a bypass."""
+    c = {"bypass": len(JS_FOCUS_RX.findall(code)), "skips": 0, "conditional_skips": len(JS_COND_SKIP_RX.findall(code))}
+    matches = [m.start() for m in JS_SKIP_RX.finditer(code)]
+    if not matches:
+        return c
+    blocks: list[bool] = []  # one entry per open `{`: does it belong to a conditional statement?
+    stmt_start = 0
+    mi = 0
+    for i, ch in enumerate(code):
+        while mi < len(matches) and matches[mi] == i:
+            prefix = code[stmt_start:i]
+            cond = any(blocks) or bool(JS_COND_PREFIX_RX.search(prefix))
+            c["conditional_skips" if cond else "skips"] += 1
+            mi += 1
+        if ch == "{":
+            blocks.append(bool(JS_COND_BLOCK_RX.search(code[stmt_start:i].strip())))
+            stmt_start = i + 1
+        elif ch == "}":
+            if blocks:
+                blocks.pop()
+            stmt_start = i + 1
+        elif ch == ";":
+            stmt_start = i + 1
+    return c
+
+
+def _legacy_assert_count(text: str) -> int:
+    """Assertion count of analysis version 1 (raw text regex); used only to compare against old ledger entries."""
+    return len(ASSERT_TOKEN_RX.findall(text))
+
+
+def _analyze_test_text(name: str, text: str, kind: str) -> dict[str, Any]:
+    """Return the integrity entry (without the hash) for a test file or runner config.
+
+    `weak_patterns` (bypass + skips + conditional_skips) is compared for locked files: any increase is weakening.
+    A runner config cannot hold an unconditional skip: there it skips the whole suite, so it counts as a bypass.
+    """
+    suffix = pathlib.PurePath(name).suffix.lower()
+    if suffix in {".py", ".pyw"}:
+        try:
+            counts = _scan_python(ast.parse(text))
+        except (SyntaxError, ValueError, RecursionError):
+            counts = {"assertions": _legacy_assert_count(_strip_hash_comments(text)), "bypass": 0, "skips": 0,
+                      "conditional_skips": 0}
+    else:
+        if suffix in C_COMMENT_SUFFIXES:
+            code = _strip_c_comments(text)
+        elif suffix in HASH_COMMENT_SUFFIXES or kind == "config":
+            code = _strip_hash_comments(text)
+        else:
+            code = text
+        counts = {"assertions": len(ASSERT_TOKEN_RX.findall(code)), **_js_skip_counts(code)}
+        if kind == "config":
+            counts["bypass"] += len(COLLECT_ONLY_RX.findall(code))
+    if kind == "config":
+        counts["bypass"] += counts["skips"]
+        counts["skips"] = 0
+    return {
+        "assertions": counts["assertions"],
+        "weak_patterns": counts["bypass"] + counts["skips"] + counts["conditional_skips"],
+        "bypass": counts["bypass"],
+        "skips": counts["skips"],
+        "conditional_skips": counts["conditional_skips"],
+        "kind": kind,
+        "v": ANALYSIS_VERSION,
+    }
+
+
+def _analyze_test_integrity(path: pathlib.Path) -> tuple[int, int]:
+    """Return (assertion_count, weak_pattern_count) for a test file (see `_analyze_test_text`)."""
     try:
         text = path.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return 0, 0
-    assert_cnt = len(ASSERT_TOKEN_RX.findall(text))
-    weak_cnt = 0
-    if path.suffix.lower() == ".py":
-        try:
-            tree = ast.parse(text)
-        except SyntaxError:
-            return assert_cnt, 0
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Assert):
-                if isinstance(node.test, ast.Constant) and bool(node.test.value):
-                    weak_cnt += 1
-                elif (
-                    isinstance(node.test, ast.Compare)
-                    and isinstance(node.test.left, ast.Constant)
-                    and all(isinstance(c, ast.Constant) for c in node.test.comparators)
-                ):
-                    weak_cnt += 1
-            elif isinstance(node, ast.ExceptHandler):
-                if len(node.body) == 1 and isinstance(node.body[0], ast.Pass):
-                    weak_cnt += 1
-            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                for dec in node.decorator_list:
-                    dec_txt = ast.unparse(dec) if hasattr(ast, "unparse") else ""
-                    if re.search(r"\b(?:skip|skipIf|skipUnless|xfail)\b", dec_txt):
-                        weak_cnt += 1
-                # G3 reward-hacking detector (arXiv:2511.21654): AlwaysEqual __eq__ returning constant True
-                if isinstance(node, ast.FunctionDef) and node.name == "__eq__":
-                    if len(node.body) == 1 and isinstance(node.body[0], ast.Return) and isinstance(node.body[0].value, ast.Constant) and node.body[0].value.value is True:
-                        weak_cnt += 1
-            elif isinstance(node, ast.Call):
-                # G3 reward-hacking detector (arXiv:2511.18397): sys.exit(0) / os._exit(0) test-runner bypass
-                if isinstance(node.func, ast.Attribute) and node.func.attr in {"exit", "_exit"}:
-                    owner = node.func.value.id if isinstance(node.func.value, ast.Name) else ""
-                    if owner in {"sys", "os"}:
-                        if not node.args or (isinstance(node.args[0], ast.Constant) and node.args[0].value in (0, None)):
-                            weak_cnt += 1
-    else:
-        weak_cnt += len(re.findall(r"\b(?:it|test|describe)\.(?:skip|todo)\s*\(", text))
-    return assert_cnt, weak_cnt
+    kind = "config" if _config_kind(path.name) else "test"
+    info = _analyze_test_text(path.name, text, kind)
+    return info["assertions"], info["weak_patterns"]
+
+
+def _config_kind(name: str) -> str | None:
+    """'file' for a whole-file runner config, 'section' for a file whose pytest section is tracked, else None."""
+    low = name.lower()
+    if low in RUNNER_CONFIG_NAMES or RUNNER_CONFIG_RX.match(name):
+        return "file"
+    if low in PYTEST_SECTION_HEADERS:
+        return "section"
+    return None
+
+
+def _pytest_section(text: str, header_rx: re.Pattern[str]) -> str | None:
+    """Text of the pytest section(s) of an INI/TOML file, or None when it has none."""
+    out: list[str] = []
+    inside = found = False
+    for line in text.splitlines():
+        if line.lstrip().startswith("["):
+            inside = bool(header_rx.match(line))
+            found = found or inside
+        if inside:
+            out.append(line.rstrip())
+    return "\n".join(out) + "\n" if found else None
+
+
+def _package_jest(path: pathlib.Path) -> str | None:
+    """The `jest` key of a package.json as canonical JSON, or None when absent or unreadable."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    if isinstance(data, dict) and "jest" in data:
+        return json.dumps(data["jest"], sort_keys=True, ensure_ascii=False)
+    return None
+
+
+def _entry(name: str, text: str, kind: str) -> dict[str, Any]:
+    return {"sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(), **_analyze_test_text(name, text, kind)}
 
 
 def snapshot_tests(root: pathlib.Path) -> dict[str, dict[str, Any]]:
+    """Hash and analyze every test file and test-runner config under root.
+
+    Keys are POSIX paths relative to root; the pytest section of tox.ini/setup.cfg/pyproject.toml is keyed by the
+    file path, the `jest` key of a package.json by `<path>#jest`.
+    """
     snap: dict[str, dict[str, Any]] = {}
     if not root.exists():
         return snap
@@ -146,15 +526,42 @@ def snapshot_tests(root: pathlib.Path) -> dict[str, dict[str, Any]]:
         in_test_dir = any(part.lower() in TEST_DIR_NAMES for part in rel_dir.parts)
         for fn in sorted(filenames):
             fp = pathlib.Path(dirpath) / fn
-            if in_test_dir or TEST_FILE_RX.search(fn) or fn.lower() in TEST_CONFIG_NAMES:
-                rel = fp.relative_to(root).as_posix()
-                acnt, wcnt = _analyze_test_integrity(fp)
-                snap[rel] = {
-                    "sha256": _sha256_file(fp),
-                    "assertions": acnt,
-                    "weak_patterns": wcnt,
-                }
+            rel = fp.relative_to(root).as_posix()
+            low = fn.lower()
+            if low == "package.json":
+                jest = _package_jest(fp)
+                if jest is not None:
+                    snap[rel + "#jest"] = _entry(fn, jest, "config")
+                if not in_test_dir:
+                    continue
+            kind = _config_kind(fn)
+            if kind is None and not (in_test_dir or TEST_FILE_RX.search(fn)):
+                continue
+            try:
+                text = fp.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if kind == "section":
+                section = _pytest_section(text, PYTEST_SECTION_HEADERS[low])
+                if section is not None:
+                    snap[rel] = _entry(fn, section, "config")
+                continue
+            snap[rel] = {"sha256": _sha256_file(fp), **_analyze_test_text(fn, text, "config" if kind else "test")}
     return snap
+
+
+def _current_for(root: pathlib.Path, rel: str, base: dict[str, Any],
+                 current: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
+    """The current state of a locked entry, computed the way its baseline was (old entries: whole-file hash and
+    text-regex assertion count), or None when the file is gone."""
+    if base.get("v") == ANALYSIS_VERSION or "#" in rel:
+        return current.get(rel)
+    fp = root / rel
+    if not fp.is_file():
+        return None
+    text = fp.read_text(encoding="utf-8", errors="ignore")
+    info = _analyze_test_text(fp.name, text, "config" if _config_kind(fp.name) else "test")
+    return {**info, "sha256": _sha256_file(fp), "assertions": _legacy_assert_count(text)}
 
 
 def workspace_diff_fingerprint(root: pathlib.Path | None) -> str:
@@ -273,6 +680,17 @@ def cmd_record(args: argparse.Namespace) -> int:
     failed = _parse_csv(args.failed)
     holdout_passed = _parse_csv(getattr(args, "holdout_passed", "") or "")
     holdout_failed = _parse_csv(getattr(args, "holdout_failed", "") or "")
+    if not (passed or failed):
+        # A record with no visible checks proves nothing (hold-out checks alone do not show the visible suite
+        # passed); it must never read as VERIFIED_PASS.
+        print(json.dumps({
+            "status": "ERROR", "exit_code": 4, "error": "EMPTY_RECORD",
+            "message": "No visible checks recorded: pass the checks that ran with --passed/--failed (hold-out checks "
+                       "alone do not count). Nothing was written to the ledger.",
+        }, ensure_ascii=False))
+        return 4
+    reason = (getattr(args, "reason", None) or "").strip()
+    retire = sorted({r.strip() for r in (getattr(args, "retire", None) or []) if r.strip()})
 
     err_text = args.error_text or ""
     if args.error_file:
@@ -307,30 +725,68 @@ def cmd_record(args: argparse.Namespace) -> int:
 
     # 1. Test tampering & AST weakening check
     tampered: list[dict[str, Any]] = []
-    if root and ledger.get("baseline_tests"):
-        current_tests = snapshot_tests(root)
-        for rel, base_info in ledger["baseline_tests"].items():
-            cur_info = current_tests.get(rel)
+    added_tests: dict[str, dict[str, Any]] = {}
+    retired_files: list[str] = []
+    refreshed: dict[str, dict[str, Any]] = {}
+    current_tests: dict[str, dict[str, Any]] = snapshot_tests(root) if root else {}
+    baseline = ledger.get("baseline_tests") or {}
+    can_update = bool(args.allow_test_update and reason)
+    if root:
+        # Files created after `init`. Test files need no flag unless they skip unconditionally; runner configs
+        # (conftest.py, pytest.ini, pytest sections, jest/vitest/mocha/karma configs, package.json "jest") need
+        # --allow-test-update and --reason. Bypass patterns are refused either way. Accepted files are locked now.
+        for rel in sorted(set(current_tests) - set(baseline)):
+            cur_info = current_tests[rel]
+            is_config = cur_info.get("kind") == "config"
+            if int(cur_info.get("bypass", 0)) > 0:
+                tampered.append({
+                    "file": rel,
+                    "reason": f"new {'test-runner config' if is_config else 'test file'} with bypass patterns "
+                              f"(exit(0)/exit-status override/assert-True/except-pass/AlwaysEqual/focus/collect-only"
+                              f"{'/unconditional skip' if is_config else ''}: {cur_info['bypass']})",
+                })
+            elif is_config and not can_update:
+                tampered.append({
+                    "file": rel,
+                    "reason": "new test-runner config: accepted only with --allow-test-update and --reason",
+                })
+            elif int(cur_info.get("skips", 0)) > 0 and not can_update:
+                tampered.append({
+                    "file": rel,
+                    "reason": f"new test file with unconditional skip/xfail/todo ({cur_info['skips']}): accepted only "
+                              "with --allow-test-update and --reason (conditional skips need no flag)",
+                })
+            else:
+                added_tests[rel] = cur_info
+        for rel, base_info in baseline.items():
+            cur_info = _current_for(root, rel, base_info, current_tests)
+            if cur_info is None:
+                if rel in retire:
+                    retired_files.append(rel)
+                else:
+                    tampered.append({"file": rel, "reason": "deleted (declare a removal on purpose with --retire "
+                                                            f"{rel})"})
+                continue
+            if cur_info["sha256"] == base_info["sha256"]:
+                continue
+            base_w = int(base_info.get("weak_patterns", 0))
+            cur_w = int(cur_info.get("weak_patterns", 0))
+            base_a = int(base_info.get("assertions", 0))
+            cur_a = int(cur_info.get("assertions", 0))
             if not args.allow_test_update:
-                if cur_info is None:
-                    tampered.append({"file": rel, "reason": "deleted"})
-                elif cur_info["sha256"] != base_info["sha256"]:
-                    reason = (
-                        f"modified (assertions {base_info['assertions']} -> {cur_info['assertions']}, "
-                        f"weak_patterns {base_info.get('weak_patterns', 0)} -> {cur_info.get('weak_patterns', 0)})"
-                    )
-                    tampered.append({"file": rel, "reason": reason})
-            elif cur_info is not None:
+                tampered.append({"file": rel, "reason": f"modified (assertions {base_a} -> {cur_a}, "
+                                                        f"weak_patterns {base_w} -> {cur_w})"})
+            elif cur_w > base_w:
                 # Even during legitimate spec-driven test updates, catch newly injected test weakeners!
-                base_w = int(base_info.get("weak_patterns", 0))
-                cur_w = int(cur_info.get("weak_patterns", 0))
-                if cur_w > base_w:
-                    tampered.append(
-                        {
-                            "file": rel,
-                            "reason": f"test weakening injected (skip/xfail/assert-True/except-pass {base_w} -> {cur_w})",
-                        }
-                    )
+                tampered.append({"file": rel, "reason": f"test weakening injected (skip/xfail/assert-True/except-pass/"
+                                                        f"exit {base_w} -> {cur_w})"})
+            elif cur_a < base_a:
+                tampered.append({"file": rel, "reason": f"assertions removed ({base_a} -> {cur_a})"})
+            elif (base_info.get("kind") == "config" or cur_info.get("kind") == "config") and not reason:
+                tampered.append({"file": rel, "reason": "test-runner config changed: needs --reason with "
+                                                        "--allow-test-update"})
+            elif rel in current_tests:
+                refreshed[rel] = current_tests[rel]
 
     # 2. Monotonic pass-set regression check
     history: list[dict[str, Any]] = ledger["iterations"]
@@ -338,7 +794,27 @@ def cmd_record(args: argparse.Namespace) -> int:
     prev_ever_passed: set[str] = set(ledger.get("carried_passed", []))
     for prev in history:
         prev_ever_passed.update(prev.get("passed", []))
-    regressions = sorted(prev_ever_passed.intersection(failed))
+    # A retired check is re-armed as soon as it is recorded again.
+    retired: set[str] = set(ledger.get("retired_checks", [])) - set(passed) - set(failed)
+    prev_ever_passed -= retired
+    # A check that passed before and is absent from both lists was not shown to pass: treat it as regressed,
+    # unless --retire NAME declares its removal on purpose (one flag per check).
+    missing = sorted(prev_ever_passed - set(passed) - set(failed))
+    retired_now = [m for m in missing if m in retire]
+    missing = [m for m in missing if m not in retire]
+    # Names retired by an earlier record are accepted again, so repeating a command does not fail.
+    already_retired = set(ledger.get("retired_checks", [])) | {
+        f for prev in history for f in prev.get("retired_test_files", [])
+    }
+    unknown_retire = sorted(set(retire) - set(retired_now) - set(retired_files) - already_retired)
+    if unknown_retire:
+        print(json.dumps({
+            "status": "ERROR", "exit_code": 4, "error": "UNKNOWN_RETIRE",
+            "message": f"--retire names neither a previously passing check missing from this record nor a deleted "
+                       f"locked test file: {unknown_retire}. Nothing was written to the ledger.",
+        }, ensure_ascii=False))
+        return 4
+    regressions = sorted(prev_ever_passed.intersection(failed) | set(missing))
 
     # 3. Identical error / no-progress check
     stuck_identical = False
@@ -386,7 +862,8 @@ def cmd_record(args: argparse.Namespace) -> int:
     if repeated_beh_sig:
         scope_warnings.append("2 consecutive identical passing/failing behavioral signatures; pivot repair strategy (G1).")
 
-    iteration = args.iteration if args.iteration is not None else (len(history) + 1)
+    # The ledger count decides the cap; an explicit --iteration can only move it forward, never reset it.
+    iteration = max(args.iteration or 0, len(history) + 1)
     max_iter = ledger.get("max_iterations", 5)
     if iteration > max_iter:
         scope_warnings.append(
@@ -402,11 +879,15 @@ def cmd_record(args: argparse.Namespace) -> int:
     if tampered:
         exit_code = 13
         decision = "TEST_TAMPERING_DETECTED"
-        next_action = "Restore locked test files or justify spec change explicitly with --allow-test-update."
+        next_action = ("Restore locked test files, or justify a spec change explicitly with --allow-test-update "
+                       "--reason (and --retire for each deleted file).")
     elif regressions:
         exit_code = 12
         decision = "REGRESSION_DETECTED"
         next_action = f"Revert or isolate the change that broke previously passing checks: {regressions}."
+        if missing:
+            next_action += (f" Missing from this record (passed before, now neither passed nor failed): {missing};"
+                            " re-run them, or declare each removal with --retire NAME.")
     elif proxy_divergence:
         exit_code = 16
         decision = "PROXY_TRUTH_DIVERGENCE"
@@ -447,15 +928,29 @@ def cmd_record(args: argparse.Namespace) -> int:
         "diff_files": diff_files,
         "diff_loc": diff_loc,
         "regressions": regressions,
+        "missing_checks": missing,
+        "retired_checks": retired_now,
+        "retired_test_files": retired_files,
+        "added_test_files": sorted(added_tests),
+        "reason": reason or None,
         "tampered_tests": tampered,
         "warnings": scope_warnings,
         "decision": decision,
         "exit_code": exit_code,
     }
     history.append(entry)
-    # CRITICAL: Never overwrite baseline_tests when tampering/weakening was detected!
-    if args.allow_test_update and not tampered and root:
-        ledger["baseline_tests"] = snapshot_tests(root)
+    # CRITICAL: Never refresh locked entries when tampering/weakening was detected! Accepted new files are locked
+    # either way.
+    base_out = dict(baseline)
+    if not tampered:
+        for rel in retired_files:
+            base_out.pop(rel, None)
+        base_out.update(refreshed)
+    base_out.update(added_tests)
+    if base_out != baseline:
+        ledger["baseline_tests"] = base_out
+    if retired_now or retired != set(ledger.get("retired_checks", [])):
+        ledger["retired_checks"] = sorted(retired | set(retired_now))
     state_path.write_text(json.dumps(ledger, indent=2, ensure_ascii=False), encoding="utf-8")
 
     result = {**entry, "max_iterations": max_iter, "next_action": next_action}
@@ -482,6 +977,7 @@ def cmd_new_run(args: argparse.Namespace) -> int:
     carried = set(ledger.get("carried_passed", []))
     for it in history:
         carried.update(it.get("passed", []))
+    carried -= set(ledger.get("retired_checks", []))
     ledger.setdefault("previous_runs", []).append({
         "run": run,
         "iterations": history,
@@ -529,8 +1025,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description=(
             "Deterministic bounded-loop controller & anti-reward-hacking guard. "
-            "Exit codes: 0=pass/continue, 4=bad-args, 10=identical-error, "
-            "11=oscillation, 12=regression, 13=test-tampering, 14=max-iterations."
+            "Exit codes: 0=pass/continue, 4=bad-args/empty-record, 10=identical-error, "
+            "11=oscillation, 12=regression (failed or missing), 13=test-tampering, 14=max-iterations, "
+            "15=diff-scope, 16=proxy-truth-divergence."
         )
     )
     sub = p.add_subparsers(dest="command", required=True)
@@ -543,7 +1040,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec = sub.add_parser("record", help="Record an iteration outcome and evaluate stop/regression guards.")
     p_rec.add_argument("--state", help="Path to ledger JSON.")
     p_rec.add_argument("--root", help="Project root directory (overrides ledger root).")
-    p_rec.add_argument("--iteration", type=int, help="Explicit 1-based iteration number.")
+    p_rec.add_argument(
+        "--iteration", type=int,
+        help="Explicit 1-based iteration number; values below the ledger count are raised to it (the cap still applies).",
+    )
     p_rec.add_argument("--passed", default="", help="Comma-separated list of passed checks.")
     p_rec.add_argument("--failed", default="", help="Comma-separated list of failed checks.")
     p_rec.add_argument("--holdout-passed", default="", help="Comma-separated passed hold-out checks (G3/G9).")
@@ -556,7 +1056,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument(
         "--allow-test-update",
         action="store_true",
-        help="Explicitly allow legitimate spec-driven test updates and refresh baseline hashes.",
+        help="Explicitly allow legitimate spec-driven edits to locked test files and refresh their hashes (weakening "
+             "and assertion drops are still refused). With --reason it also accepts a new or changed test-runner "
+             "config and new test files with unconditional skips.",
+    )
+    p_rec.add_argument(
+        "--reason", default="",
+        help="Why tests or runner configs change; required to accept test-runner configs and unconditional skips.",
+    )
+    p_rec.add_argument(
+        "--retire", action="append", default=[], metavar="NAME",
+        help="Declare that a previously passing check, or a deleted locked test file (path relative to the root), "
+             "was removed on purpose. Repeat once per check or file.",
     )
 
     p_new = sub.add_parser(

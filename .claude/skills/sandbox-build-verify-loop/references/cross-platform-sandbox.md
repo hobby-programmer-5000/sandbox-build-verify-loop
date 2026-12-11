@@ -19,12 +19,12 @@ Load this reference whenever executing build/test harnesses on Windows hosts, in
 
 ## 3. Loopback Networking: `127.0.0.1` vs `localhost` & Proxy Bypass
 
-- **Avoid `localhost`:** On Windows and Node 18+, `localhost` often resolves to IPv6 `::1` while local test servers bind IPv4 `127.0.0.1`, causing `ECONNREFUSED` or multi-second fallback timeouts.
+- **Avoid `localhost`:** Since Node 17, `dns.lookup` returns addresses in resolver order (verbatim) instead of IPv4-first, so `localhost` may resolve to IPv6 `::1` while local test servers bind IPv4 `127.0.0.1`, causing `ECONNREFUSED` or multi-second fallback timeouts.
 - **Use ephemeral IPv4 ports:** Allocate a guaranteed free port via `python -X utf8 scripts/sandbox_harness_probe.py free-port` and bind/connect strictly to `http://127.0.0.1:<port>`.
 - **Bypass sandbox/corporate proxies for loopback:** Many environments set `http_proxy` / `https_proxy`, which breaks local HTTP or Chrome DevTools Protocol (CDP) `/json/list` requests unless bypassed. Always:
   - Export `NO_PROXY=127.0.0.1,localhost` and `no_proxy=127.0.0.1,localhost`.
   - Use `urllib.request.ProxyHandler({})` in Python loopback clients (built into `sandbox_harness_probe.py wait-http`).
-  - Pass `--proxy-bypass-list=<-loopback>` to headless Chromium/Edge.
+  - Headless Chromium/Edge already bypasses the proxy for loopback. Never pass `--proxy-bypass-list=<-loopback>`: that token removes the implicit loopback bypass and sends `127.0.0.1` traffic to a configured proxy. To force direct connections use `--no-proxy-server`, or list hosts explicitly (`--proxy-bypass-list=127.0.0.1;localhost`, which `browser-flags` emits).
 
 ## 4. Offline-Isolated Headless Browser Flags
 
@@ -33,7 +33,7 @@ External CDN scripts, analytics, or webfont URLs cause headless browser E2E chec
 ```text
 --headless=new
 --host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1
---proxy-bypass-list=<-loopback>
+--proxy-bypass-list=127.0.0.1;localhost
 --no-first-run
 --no-default-browser-check
 --disable-background-networking
@@ -48,3 +48,4 @@ External CDN scripts, analytics, or webfont URLs cause headless browser E2E chec
 
 - Killing only a parent shell/wrapper PID on Windows leaves grandchild dev servers (`node`, `uvicorn`, `chrome`) running and holding open ports or temp file locks (`PermissionError` on `TemporaryDirectory` cleanup).
 - Wrap every E2E command with `python -X utf8 scripts/sandbox_harness_probe.py run --timeout <sec> -- <cmd...>`, which kills the entire process tree on timeout (`taskkill /T /F /PID` on Windows; `start_new_session=True` + `os.killpg` on POSIX).
+- On Windows, `run` (and `mutant_smoke.py --test-cmd`) resolves `npm`, `npx` and other `.cmd`/`.bat` launchers through `PATH`/`PATHEXT`. `cmd.exe` re-parses a batch file's command line, so an argument containing `&`, `|`, `<`, `>`, `^` or `%` would run a command or redirect output (the "BatBadBut" class); the same holds for the launcher's own path (a folder named `R&D`), which goes to `cmd.exe` unquoted when it has no spaces. Such a launch is refused with exit `4`; call the underlying program directly (for example `node <script>`) when an argument needs those characters.

@@ -6,7 +6,7 @@
 
 ## What's New in v2.2.0
 
-- **2023–2026 Literature Frontiers (`references/literature_frontiers_2026.md`):** Verbatim-verified synthesis of 60 `cs.SE`/`cs.CL`/`cs.CR` arXiv papers establishing 12 guardrails (`G1–G12`) covering APR convergence, diff-scope cliffs (`>=3` files / `>100` LOC / `>=7` hard cliff), reward hacking, equivalent-mutant filtering, and static-vs-dynamic security verification.
+- **2023–2026 Literature Frontiers (`references/literature_frontiers_2026.md`):** Verbatim-verified synthesis of 60 `cs.SE`/`cs.CL`/`cs.CR` arXiv papers establishing 12 guardrails (`G1–G12`) covering APR convergence, a diff-scope cap heuristic (`>=3` files / `>100` LOC / `>=7` hard halt, derived from the scope of reference fixes, not of agents' own diffs), reward hacking, equivalent-mutant filtering, and static-vs-dynamic security verification.
 - **Anti-Reward-Hacking & Divergence Loop Controller (`scripts/loop_guard.py`):** Fixes baseline-poisoning bug when tampering is detected under `--allow-test-update`; locks root test runner configs (`conftest.py`, `pytest.ini`, `pyproject.toml`); detects AST `AlwaysEqual` and `sys.exit(0)` bypasses (`G3`); adds `behavioral_signature` tracking (`G1`), `--diff-files`/`--diff-loc`/`--enforce-diff-cap` (`exit 15`, `G2`), and `--holdout-passed`/`--holdout-failed` `PROXY_TRUTH_DIVERGENCE` (`exit 16`, `G9`).
 - **Equivalent-Filtered Mutant Smoke & Faster Multi-Stack Gates (`scripts/mutant_smoke.py`, `scripts/run_static_gates.py`, `scripts/sandbox_harness_probe.py`):** Filters `__main__`/`TYPE_CHECKING`/CLI `default=` dead/equivalent mutants and spreads mutations across function bodies (`G5`); fixes Windows `shlex.split` quote handling and Rust lifetime (`'a`) delimiter false positives; expands AST sinks (`os.system`, `os.popen`, `marshal.loads`, aliased `from subprocess import run`); caches `shutil.which` for ~`1.59x` faster static scans.
 
@@ -21,11 +21,11 @@
 - **Multi-Stack & Inline-HTML Static Gate (`scripts/run_static_gates.py`):**
   - Covers Python (in-memory `compile()` with **zero `__pycache__` pollution**), JS/ESM (`node --check`), **inline `<script>` (classic/module/JSON/importmap), `<style>`, and duplicate DOM IDs in `.html` files**, JSON, TOML, XML/SVG/`.csproj`, YAML, CSS, SQL, Dockerfile, Shell (`sh -n`), PowerShell parser, and delimiter checks for TS/Go/Rust/C/C++/C#/Java/Kotlin, plus optional `--external` auto-detection (`ruff`, `gofmt`, `clang/gcc`, `hadolint`).
   - Built-in security & hygiene scanning: high-confidence secrets, Trojan Source bidirectional Unicode controls, unresolved git merge conflict markers, UTF-8 BOM, and CRLF shebang detection.
-  - Structured `--json` output and distinct exit codes (`0`=pass, `1`=syntax, `2`=structural, `3`=security, `4`=bad args, `5`=timeout/env).
+  - Structured `--json` output and distinct exit codes (`0`=pass, `1`=syntax, `2`=structural, `3`=security, `4`=bad args, missing target, or no checkable file (`NO_FILES_CHECKED`: an empty directory, binary files only, or everything excluded), `5`=timeout/env).
   - Keeps `scripts/check_syntax_gates.py` as a 100% backward-compatible wrapper.
 - **Deterministic Loop Controller & Anti-Reward-Hacking Guard (`scripts/loop_guard.py`):**
   - Locks baseline test file SHA-256 hashes and assertion counts (`exit 13` on test tampering).
-  - Enforces monotonic pass-set protection (`exit 12` when a fix regresses a previously passing check).
+  - Enforces monotonic pass-set protection (`exit 12` when a fix regresses a previously passing check, or a check that passed earlier is missing from a record and was not retired with `--retire`).
   - Normalizes volatile tokens (timestamps, PIDs, ephemeral ports, hex pointers) to detect identical repeating errors (`exit 10`), `A -> B -> A` ping-pong oscillation (`exit 11`), and hard iteration-cap exhaustion (`exit 14`).
   - Adds an explicit 4-state Terminal Status Contract (`VERIFIED_PASS`, `PARTIAL_VERIFIED`, `BLOCKED_SPEC_CONFLICT`, `HALTED_LOOP_BUDGET`) to prevent coerced test-cheating.
 - **Cross-Platform Sandbox Probe (`scripts/sandbox_harness_probe.py`):**
@@ -70,7 +70,9 @@ sandbox-build-verify-loop/
 │   ├── cross-platform-sandbox.md      # Windows PowerShell, UTF-8, loopback & headless browser guide
 │   └── literature_frontiers_2026.md   # Verbatim-verified 2023-2026 arXiv cross-analysis (60 cs.SE/CL/CR papers)
 ├── tests/
-│   └── test_gates.py                  # Unit & integration test suite for all bundled scripts
+│   ├── test_gates.py                  # Unit & integration test suite for all bundled scripts
+│   ├── test_audit_2026_12.py          # Regression tests for the 2026-12 audit fixes (AC-sbx-B1 ... B19)
+│   └── test_cleanroom_2026_12.py      # Regression tests for the clean-room review findings (RV-sbx-F1 ... F15)
 ├── CONTRIBUTORS.md                    # Human-AI role division
 ├── LICENSE                            # MIT License
 └── README.md

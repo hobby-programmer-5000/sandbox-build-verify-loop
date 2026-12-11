@@ -41,5 +41,8 @@ jobs:
       - name: Run unit test suite
         run: python -X utf8 -B -m unittest discover -s tests -v
 
+      # --timeout 180 instead of the 20 s default: this test command spawns a loop_guard subprocess per step and took
+      # 17 s on Python 3.15 and 40 s on Python 3.10 on a local Windows run, so 20 s would time out the unmutated
+      # baseline. A timeout is reported as TIMEOUT and never counted as a kill, so the larger value cannot inflate it.
       - name: Run 1-mutant sensitivity smoke check
-        run: python -X utf8 -B scripts/mutant_smoke.py --root . --source scripts/loop_guard.py --test-cmd "python -m unittest tests.test_gates.TestLoopGuard" --max-mutants 3 --min-killed 1
+        run: python -X utf8 -B scripts/mutant_smoke.py --root . --source scripts/loop_guard.py --test-cmd "python -m unittest tests.test_gates.TestLoopGuard tests.test_audit_2026_12.TestLoopGuardAudit" --max-mutants 3 --min-killed 1 --timeout 180
