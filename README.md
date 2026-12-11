@@ -81,7 +81,7 @@ sandbox-build-verify-loop/
 | Role | Contributor | Scope |
 | :--- | :--- | :--- |
 | **Project Owner & Loop Architect** | `@hobby-programmer-5000` | Loop architecture, domain-agnostic & model-agnostic policy, stop-rule governance, final review |
-| **AI Co-Author & Verification Engineer** | **Gemini** (`@gemini-code-assist-user`) | `SKILL.md` v2 specification, deterministic gate/guard/probe scripts, reference packs, test suite & docs |
+| **AI Co-Author & Verification Engineer** | **Gemini** (`@gemini-code-assist-user`) | `SKILL.md` v1–v2.2, 2026 literature guardrails (G1–G12), `run_static_gates.py` (13 stacks, AST sinks, secrets), `loop_guard.py` (test lock, regression guard, test-weakening check), `sandbox_harness_probe.py`, first `mutant_smoke.py`, references, tests, CI & install guide |
 | **AI Co-Author & Loop Verification Engineer** | **Claude** (`@claude`) | `.claude/skills` copy + sync CI, `mutant_smoke.py` timeout/equivalent/extended operators, `loop_guard.py` relative root, `new-run` & cap warning, matching tests |
 
 ## License
