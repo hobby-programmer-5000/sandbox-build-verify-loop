@@ -49,8 +49,11 @@ if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 # Excluded by name at any depth: VCS metadata, caches, vendored packages and tool outputs whose names are not
-# also common source folder names. `build/`, `dist/`, `target/` and `out/` are excluded at the walked target's root,
-# or deeper when they hold no `__init__.py` (a Python package of that name is source); `bin/` and `obj/` only next
+# also common source folder names. `build/`, `dist/`, `target/` and `out/` are excluded at the walked target's root.
+# Deeper, `dist/` and `target/` are excluded unless they hold an `__init__.py` (a Python package of that name is
+# source); `build/` and `out/` are source folders (tools/build, src/out) and excluded only next to a build marker
+# (package.json, tsconfig.json, CMakeLists.txt, pom.xml, Cargo.toml, ... in the parent) or holding one
+# (CMakeCache.txt, build.ninja), and never when they hold an `__init__.py`; `bin/` and `obj/` only next
 # to a .NET project file; any directory holding a `pyvenv.cfg` (virtualenv) or a `conda-meta/` folder (conda
 # environment), whatever its name. See `_is_excluded_dir`.
 DEFAULT_EXCLUDE_DIRS = frozenset(
@@ -73,6 +76,13 @@ DEFAULT_EXCLUDE_DIRS = frozenset(
     }
 )
 BUILD_OUTPUT_DIRS = frozenset({"build", "dist", "target", "out"})
+# Below the root these names are output folders only next to (or holding) a build marker: see `_is_excluded_dir`.
+SOURCE_LIKE_OUTPUT_DIRS = frozenset({"build", "out"})
+BUILD_MARKERS_BESIDE = (
+    "package.json", "tsconfig.json", "CMakeLists.txt", "meson.build", "build.gradle", "build.gradle.kts",
+    "settings.gradle", "settings.gradle.kts", "pom.xml", "setup.py", "pyproject.toml", "Cargo.toml",
+)
+BUILD_MARKERS_INSIDE = ("CMakeCache.txt", "build.ninja")
 DOTNET_OUTPUT_DIRS = frozenset({"bin", "obj"})
 DOTNET_PROJECT_SUFFIXES = (".csproj", ".fsproj", ".vbproj", ".sln")
 # Files of unknown type larger than this are not read for the secret scan.
@@ -249,7 +259,14 @@ def _is_excluded_dir(parent: pathlib.Path, name: str, exclude_dirs: set[str], *,
     if (d / "pyvenv.cfg").is_file() or (d / "conda-meta").is_dir():
         return True
     if name.lower() in BUILD_OUTPUT_DIRS:
-        return at_root or not (d / "__init__.py").is_file()
+        if at_root:
+            return True
+        if (d / "__init__.py").is_file():
+            return False
+        if name.lower() not in SOURCE_LIKE_OUTPUT_DIRS:
+            return True
+        return any((parent / m).is_file() for m in BUILD_MARKERS_BESIDE) or \
+            any((d / m).is_file() for m in BUILD_MARKERS_INSIDE)
     if name.lower() in DOTNET_OUTPUT_DIRS:
         try:
             return any(c.suffix.lower() in DOTNET_PROJECT_SUFFIXES for c in parent.iterdir() if c.is_file())
@@ -441,7 +458,21 @@ _JSX_KEYWORDS = frozenset({"return", "yield", "await", "case", "default", "else"
 _JSX_NAME_RX = re.compile(r"[A-Za-z_$][\w$.:-]*")
 
 
+def _blank_jsx_checked(text: str) -> tuple[str, bool]:
+    """(`_blank_jsx_raw(text)`, True), or (text unchanged, False) when the JSX nests deeper than the recursion limit
+    allows."""
+    try:
+        return _blank_jsx_raw(text), True
+    except RecursionError:
+        return text, False
+
+
 def _blank_jsx(text: str) -> str:
+    """`_blank_jsx_raw`; text nested too deep to scan comes back unchanged (see `_blank_jsx_checked`)."""
+    return _blank_jsx_checked(text)[0]
+
+
+def _blank_jsx_raw(text: str) -> str:
     """Blank JSX text, tag markup and attribute strings in .jsx/.tsx source (newlines kept), so `(`, `'` or `/` in
     text like `<p>Don't (incl. tax)</p>` or `<img src={u} />` does not count as code. Expression containers `{...}`
     stay, so their braces and parentheses are still checked. A `<` that does not parse as a complete element with
@@ -1211,7 +1242,12 @@ def _check_file(
     elif suffix in {".ts", ".tsx", ".mts", ".cts", ".jsx", ".go", ".rs", ".c", ".h", ".cpp", ".hpp", ".cc", ".cs", ".java", ".kt"}:
         lang = {".rs": "rust", ".cs": "cs", ".ts": "js", ".tsx": "js", ".mts": "js", ".cts": "js", ".jsx": "js"}.get(suffix, "")
         # JSX text and tag markup are not code: blank them (expression containers `{...}` stay) before the check.
-        bal = _check_balanced_delimiters(_blank_jsx(text) if suffix in {".jsx", ".tsx"} else text, lang=lang)
+        # JSX nested deeper than the recursion limit is not checked: a warning says so.
+        checked, ok = _blank_jsx_checked(text) if suffix in {".jsx", ".tsx"} else (text, True)
+        bal = _check_balanced_delimiters(checked, lang=lang) if ok else None
+        if not ok:
+            warnings.append({"file": pstr, "category": "env", "gate": "jsx_nesting_too_deep",
+                             "message": "JSX nests too deep for the delimiter check; it was not checked."})
         if bal:
             errors.append({"file": pstr, "category": "syntax", "gate": "delimiter_balance", "message": bal})
         if enable_external:

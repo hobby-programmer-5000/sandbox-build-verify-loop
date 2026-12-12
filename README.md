@@ -25,6 +25,9 @@
   - Keeps `scripts/check_syntax_gates.py` as a 100% backward-compatible wrapper.
 - **Deterministic Loop Controller & Anti-Reward-Hacking Guard (`scripts/loop_guard.py`):**
   - Locks baseline test file SHA-256 hashes and assertion counts (`exit 13` on test tampering).
+  - Tracks test-runner configs (pytest, jest, vitest, mocha, karma, playwright, cypress, `vite.config.*` in a Vitest project, `package.json#jest` and `package.json#scripts.test`) and Cypress `.cy.*` specs; refuses runner bypasses in new files also through `getattr`/`__import__`/`importlib`/`sys.modules`/`exec`-literal routes, exit references, always-true test scripts (`|| true`, `exit 0`) and project-local helper modules (followed to depth 2). Dynamic code (`dynamic_code`) needs `--allow-test-update --reason`; a narrow per-parameter xfail (`raises=` + `strict=True`, `narrow_xfails`) does not. A refused record locks no new file (`deferred_test_files`); old-format entries are upgraded (`migrated_entries`) and `new-run` adopts newly tracked kinds in older ledgers. Computed names and strings, data-dependent `exec`, `ctypes`/`pickle`/C extensions, `sys.path` tricks, entry-point plugins and helpers past depth 2 are not caught.
+  - Since the 2026-12 clean-room review: exit statuses folded to zero (`-0`, `False * 1`, `256`), positional `pytest.exit('r', 0)`, overwritten unittest/pytest results (`TestResult.wasSuccessful`, also through `setattr`/`vars`), assertions that cannot fail (`assertTrue(True)`, `assert x or True`: weakening in a locked file, flag and reason in a new one), skips with an always-true condition the file decides, test scripts ending in an always-succeeding command (`; true`, `| cat`, `echo`, a trailing `&`), `.npmrc` script settings (`.npmrc#scripts`), helpers reached through `runpy`/`spec_from_file_location` and in runner hooks, and tests under `build/`/`dist/`/`target/` inside test dirs or pytest `testpaths` are all caught; `new-run` no longer adopts files with a bypass.
+  - Known limits (documented, not closed): helpers over 1 MiB are not scanned (they need `--allow-test-update --reason`), computed `runpy` paths and computed imports in helpers, `mock.patch` of `TestResult` methods and custom runners, an always-true condition built from names outside the file, JS `process.exit` in specs, `| tee`, `.yarnrc` and the user's `~/.npmrc`. AC-L2-7's adoption applies to a ledger made by the previous version. Details: `SKILL.md` ("What the exit scan cannot catch") and `references/anti-reward-hacking.md`.
   - Enforces monotonic pass-set protection (`exit 12` when a fix regresses a previously passing check, or a check that passed earlier is missing from a record and was not retired with `--retire`).
   - Normalizes volatile tokens (timestamps, PIDs, ephemeral ports, hex pointers) to detect identical repeating errors (`exit 10`), `A -> B -> A` ping-pong oscillation (`exit 11`), and hard iteration-cap exhaustion (`exit 14`).
   - Adds an explicit 4-state Terminal Status Contract (`VERIFIED_PASS`, `PARTIAL_VERIFIED`, `BLOCKED_SPEC_CONFLICT`, `HALTED_LOOP_BUDGET`) to prevent coerced test-cheating.
@@ -72,7 +75,9 @@ sandbox-build-verify-loop/
 ├── tests/
 │   ├── test_gates.py                  # Unit & integration test suite for all bundled scripts
 │   ├── test_audit_2026_12.py          # Regression tests for the 2026-12 audit fixes (AC-sbx-B1 ... B19)
-│   └── test_cleanroom_2026_12.py      # Regression tests for the clean-room review findings (RV-sbx-F1 ... F15)
+│   ├── test_cleanroom_2026_12.py      # Regression tests for the clean-room review findings (RV-sbx-F1 ... F15)
+│   ├── test_limits_2026_12.py         # Acceptance tests for the 2026-12 limits run (AC-L1 ... AC-L3, AC-G)
+│   └── test_cleanroom_limits_r1.py    # Regression tests for the limits clean-room review (cr1 A1 ... B15)
 ├── CONTRIBUTORS.md                    # Human-AI role division
 ├── LICENSE                            # MIT License
 └── README.md
