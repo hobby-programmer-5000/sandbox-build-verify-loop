@@ -116,7 +116,7 @@ CMD_METACHARS = frozenset("&|<>^%\r\n")
 def cmd_metachar_args(cmd: list[str]) -> list[str]:
     """Launcher path and arguments that cmd.exe would interpret when cmd[0] is a .cmd/.bat launcher on Windows
     (else []). The path counts too: `C:\\R&D\\x.cmd` is split at `&` by cmd.exe."""
-    if os.name != "nt" or not cmd or not cmd[0].lower().endswith((".cmd", ".bat")):
+    if os.name != "nt" or not cmd or not cmd[0].rstrip(" .").lower().endswith((".cmd", ".bat")):
         return []
     return [a for a in cmd if CMD_METACHARS.intersection(a)]
 

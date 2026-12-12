@@ -226,7 +226,7 @@ def _resolve_program(cmd: list[str]) -> list[str]:
         found = shutil.which(cmd[0])
         if found:
             cmd = [found, *cmd[1:]]
-    if os.name == "nt" and cmd and cmd[0].lower().endswith((".cmd", ".bat")):
+    if os.name == "nt" and cmd and cmd[0].rstrip(" .").lower().endswith((".cmd", ".bat")):
         unsafe = [a for a in cmd if CMD_METACHARS.intersection(a)]
         if unsafe:
             raise ValueError(
