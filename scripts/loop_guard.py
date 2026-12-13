@@ -51,9 +51,9 @@ import operator
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
-import tempfile
 from typing import Any
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -1824,13 +1824,44 @@ def _current_for(root: pathlib.Path, rel: str, base: dict[str, Any],
     return {**info, "sha256": _sha256_file(fp), "assertions": _legacy_assert_count(text)}
 
 
+def _safe_which(name: str) -> str | None:
+    """shutil.which without the current directory, which Windows searches before PATH.
+
+    The project being checked could otherwise supply its own git.exe or git.bat.
+    A current directory that is itself listed in PATH is still searched, in PATH order."""
+    found = shutil.which(name)
+    if not found or os.name != "nt" or os.path.dirname(name):
+        return found
+    here = os.path.normcase(os.path.abspath(os.curdir))
+    if os.path.normcase(os.path.dirname(os.path.abspath(found))) != here:
+        return found
+    exts = [e for e in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(os.pathsep) if e]
+    names = [name] if os.path.splitext(name)[1].lower() in {e.lower() for e in exts} else [name + e for e in exts]
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        for n in names:
+            if d and os.path.isfile(os.path.join(d, n)):
+                return os.path.join(d, n)
+    return None
+
+
+_GIT_BIN: list[str | None] = []
+
+
+def _git_bin() -> str | None:
+    """git, resolved once through PATH and then always called by its full path."""
+    if not _GIT_BIN:
+        _GIT_BIN.append(_safe_which("git"))
+    return _GIT_BIN[0]
+
+
 def workspace_diff_fingerprint(root: pathlib.Path | None) -> str:
     if root is None or not root.exists():
         return "no-root"
-    if (root / ".git").exists():
+    git_bin = _git_bin() if (root / ".git").exists() else None
+    if git_bin:
         try:
             proc_diff = subprocess.run(
-                ["git", "-C", str(root), "diff", "--no-ext-diff", "HEAD"],
+                [git_bin, "-C", str(root), "diff", "--no-ext-diff", "HEAD"],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -1838,7 +1869,7 @@ def workspace_diff_fingerprint(root: pathlib.Path | None) -> str:
                 timeout=10,
             )
             proc_stat = subprocess.run(
-                ["git", "-C", str(root), "status", "--porcelain"],
+                [git_bin, "-C", str(root), "status", "--porcelain"],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -1865,8 +1896,21 @@ def workspace_diff_fingerprint(root: pathlib.Path | None) -> str:
     return h.hexdigest()[:16]
 
 
-def _default_state_path() -> pathlib.Path:
-    return pathlib.Path(tempfile.gettempdir()) / "sandbox_build_verify_loop_ledger.json"
+def _default_state_dir() -> pathlib.Path:
+    """Per-user folder for ledgers created without --state. Never the shared temp directory: there another
+    local user could prepare the file, and every project would share one ledger."""
+    if os.name == "nt" and os.environ.get("LOCALAPPDATA"):
+        return pathlib.Path(os.environ["LOCALAPPDATA"]) / "sandbox-build-verify-loop"
+    base = os.environ.get("XDG_STATE_HOME") or str(pathlib.Path.home() / ".local" / "state")
+    return pathlib.Path(base) / "sandbox-build-verify-loop"
+
+
+def _default_state_path(root: pathlib.Path | None = None) -> pathlib.Path:
+    """One ledger per project: named after the resolved project root, or the current directory without --root."""
+    key_dir = (root or pathlib.Path.cwd()).resolve()
+    digest = hashlib.sha256(os.path.normcase(str(key_dir)).encode("utf-8")).hexdigest()[:16]
+    label = re.sub(r"[^A-Za-z0-9._-]", "_", key_dir.name)[:40] or "root"
+    return _default_state_dir() / f"{label}-{digest}.json"
 
 
 def _parse_csv(val: str) -> list[str]:
@@ -1918,8 +1962,8 @@ def _helper_why(info: dict[str, Any]) -> str:
 
 def cmd_init(args: argparse.Namespace) -> int:
     root = pathlib.Path(args.root).resolve() if args.root else None
-    state_path = pathlib.Path(args.state) if args.state else _default_state_path()
-    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path = pathlib.Path(args.state) if args.state else _default_state_path(root)
+    state_path.parent.mkdir(mode=0o777 if args.state else 0o700, parents=True, exist_ok=True)
     stored_root, relative = _root_for_ledger(root, state_path) if root else (None, False)
     baseline = snapshot_tests(root) if root else {}
     support, reach = support_map(root, baseline) if root else ({}, {})
@@ -1947,7 +1991,7 @@ def cmd_init(args: argparse.Namespace) -> int:
 
 
 def cmd_record(args: argparse.Namespace) -> int:
-    state_path = pathlib.Path(args.state) if args.state else _default_state_path()
+    state_path = pathlib.Path(args.state) if args.state else _default_state_path(pathlib.Path(args.root) if args.root else None)
     if not state_path.exists():
         print(
             json.dumps({"status": "ERROR", "exit_code": 4, "message": f"Ledger not found: {state_path}"}),
@@ -2529,11 +2573,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_init = sub.add_parser("init", help="Initialize a loop ledger and lock baseline test SHA-256 hashes.")
     p_init.add_argument("--root", help="Project root directory for test locking & diff fingerprinting.")
-    p_init.add_argument("--state", help="Path to ledger JSON (default: OS temp dir).")
+    p_init.add_argument(
+        "--state",
+        help="Path to ledger JSON (default: one file per project root in a per-user folder; printed as state_file).",
+    )
     p_init.add_argument("--max-iterations", type=int, default=5, help="Hard iteration ceiling (default: 5).")
 
     p_rec = sub.add_parser("record", help="Record an iteration outcome and evaluate stop/regression guards.")
-    p_rec.add_argument("--state", help="Path to ledger JSON.")
+    p_rec.add_argument(
+        "--state",
+        help="Path to ledger JSON: the state_file that init printed (default: the per-user file of --root, or of "
+             "the current directory).",
+    )
     p_rec.add_argument("--root", help="Project root directory (overrides ledger root).")
     p_rec.add_argument(
         "--iteration", type=int,
@@ -2569,11 +2620,11 @@ def build_parser() -> argparse.ArgumentParser:
         "new-run",
         help="Start a new pipeline run on this ledger: keep the test locks, restart the iteration count at 1.",
     )
-    p_new.add_argument("--state", help="Path to ledger JSON.")
+    p_new.add_argument("--state", help="Path to ledger JSON (default: the per-user file of the current directory).")
     p_new.add_argument("--reason", required=True, help="Why a new run starts (e.g. the review that reopened the stage).")
 
     p_stat = sub.add_parser("status", help="Inspect current ledger history and last verdict.")
-    p_stat.add_argument("--state", help="Path to ledger JSON.")
+    p_stat.add_argument("--state", help="Path to ledger JSON (default: the per-user file of the current directory).")
     return p
 
 

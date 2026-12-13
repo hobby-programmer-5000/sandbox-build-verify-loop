@@ -34,10 +34,32 @@ if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 
+def _safe_which(name: str) -> str | None:
+    """shutil.which without the current directory, which Windows searches before PATH.
+
+    The project under test could otherwise supply a launcher that shadows the one on PATH.
+    A current directory that is itself listed in PATH is still searched, in PATH order."""
+    found = shutil.which(name)
+    if not found or os.name != "nt" or os.path.dirname(name):
+        return found
+    here = os.path.normcase(os.path.abspath(os.curdir))
+    if os.path.normcase(os.path.dirname(os.path.abspath(found))) != here:
+        return found
+    exts = [e for e in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(os.pathsep) if e]
+    names = [name] if os.path.splitext(name)[1].lower() in {e.lower() for e in exts} else [name + e for e in exts]
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        for n in names:
+            if d and os.path.isfile(os.path.join(d, n)):
+                return os.path.join(d, n)
+    return None
+
+
 def _kill_tree(pid: int) -> None:
     if os.name == "nt":
+        # Full path: a bare name would be looked up in the current directory first.
+        taskkill = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "taskkill.exe")
         subprocess.run(
-            ["taskkill", "/T", "/F", "/PID", str(pid)],
+            [taskkill, "/T", "/F", "/PID", str(pid)],
             capture_output=True,
             check=False,
         )
@@ -132,7 +154,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         cmd[0] = sys.executable
     elif os.name == "nt" and not os.path.dirname(cmd[0]):
         # Popen does not apply PATHEXT: resolve .cmd/.bat launchers (npm, npx, pnpm, yarn, tsc, vite) like the shell.
-        found = shutil.which(cmd[0])
+        found = _safe_which(cmd[0])
         if found:
             cmd[0] = found
     unsafe = cmd_metachar_args(cmd)

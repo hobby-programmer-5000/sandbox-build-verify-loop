@@ -275,9 +275,29 @@ def _is_excluded_dir(parent: pathlib.Path, name: str, exclude_dirs: set[str], *,
     return False
 
 
+def _safe_which(name: str) -> str | None:
+    """shutil.which without the current directory, which Windows searches before PATH.
+
+    The scanned project could otherwise supply its own node.bat, bash.exe, pwsh.cmd and so on.
+    A current directory that is itself listed in PATH is still searched, in PATH order."""
+    found = shutil.which(name)
+    if not found or os.name != "nt" or os.path.dirname(name):
+        return found
+    here = os.path.normcase(os.path.abspath(os.curdir))
+    if os.path.normcase(os.path.dirname(os.path.abspath(found))) != here:
+        return found
+    exts = [e for e in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(os.pathsep) if e]
+    names = [name] if os.path.splitext(name)[1].lower() in {e.lower() for e in exts} else [name + e for e in exts]
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        for n in names:
+            if d and os.path.isfile(os.path.join(d, n)):
+                return os.path.join(d, n)
+    return None
+
+
 @functools.lru_cache(maxsize=32)
 def _which_cached(name: str) -> str | None:
-    return shutil.which(name)
+    return _safe_which(name)
 
 
 def _clean_env() -> dict[str, str]:
@@ -288,7 +308,10 @@ def _clean_env() -> dict[str, str]:
     return env
 
 
-def _run_tool(cmd: list[str], timeout: int) -> tuple[int, str, str]:
+def _run_tool(cmd: list[str], timeout: int, extra_env: dict[str, str] | None = None) -> tuple[int, str, str]:
+    env = _clean_env()
+    if extra_env:
+        env.update(extra_env)
     try:
         proc = subprocess.run(
             cmd,
@@ -297,7 +320,7 @@ def _run_tool(cmd: list[str], timeout: int) -> tuple[int, str, str]:
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
-            env=_clean_env(),
+            env=env,
         )
         return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
     except subprocess.TimeoutExpired:
@@ -822,8 +845,8 @@ def _run_project_checks(targets: list[pathlib.Path], timeout: int, skipped_tools
 
         # TypeScript
         if (d / "tsconfig.json").exists():
-            tsc = shutil.which("tsc")
-            npx = shutil.which("npx")
+            tsc = _safe_which("tsc")
+            npx = _safe_which("npx")
             cmd = [tsc, "--noEmit", "-p", str(d / "tsconfig.json")] if tsc else ([npx, "--no-install", "tsc", "--noEmit", "-p", str(d / "tsconfig.json")] if npx else None)
             if cmd:
                 rc, out, err = _run_tool(cmd, timeout)
@@ -836,7 +859,7 @@ def _run_project_checks(targets: list[pathlib.Path], timeout: int, skipped_tools
 
         # Rust
         if (d / "Cargo.toml").exists():
-            cargo = shutil.which("cargo")
+            cargo = _safe_which("cargo")
             if cargo:
                 rc, out, err = _run_tool([cargo, "check", "--manifest-path", str(d / "Cargo.toml"), "--all-targets"], timeout)
                 if rc != 0:
@@ -846,7 +869,7 @@ def _run_project_checks(targets: list[pathlib.Path], timeout: int, skipped_tools
 
         # Go
         if (d / "go.mod").exists():
-            go_bin = shutil.which("go")
+            go_bin = _safe_which("go")
             if go_bin:
                 try:
                     proc = subprocess.run([go_bin, "vet", "./..."], cwd=str(d), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, env=_clean_env())
@@ -860,7 +883,7 @@ def _run_project_checks(targets: list[pathlib.Path], timeout: int, skipped_tools
         # C# / .NET
         csprojs = list(d.glob("*.csproj"))
         if csprojs:
-            dotnet = shutil.which("dotnet")
+            dotnet = _safe_which("dotnet")
             if dotnet:
                 for cs in csprojs:
                     rc, out, err = _run_tool([dotnet, "build", str(cs), "--no-restore", "-nologo"], timeout)
@@ -1025,6 +1048,13 @@ def _check_file(
     errors: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
     pstr = str(path)
+    # External tools get the absolute path: a relative name that starts with "-" or "@" would be read as an option.
+    tool_path = os.path.abspath(pstr)
+
+    def run_on_file(cmd: list[str], extra_env: dict[str, str] | None = None) -> tuple[int, str, str]:
+        rc, out, err = _run_tool(cmd, timeout, extra_env)
+        return rc, out.replace(tool_path, pstr), err.replace(tool_path, pstr)
+
     suffix = path.suffix.lower()
     is_dockerfile = _is_dockerfile(path)
 
@@ -1098,7 +1128,7 @@ def _check_file(
         if enable_external:
             ruff_bin = _which_cached("ruff")
             if ruff_bin:
-                rc, out, err = _run_tool([ruff_bin, "check", "--quiet", pstr], timeout)
+                rc, out, err = run_on_file([ruff_bin, "check", "--quiet", tool_path])
                 if rc == 124:
                     errors.append({"file": pstr, "category": "timeout", "gate": "ruff", "message": err})
                 elif rc != 0:
@@ -1111,7 +1141,7 @@ def _check_file(
     # --- JavaScript ---
     elif suffix in {".js", ".mjs", ".cjs"}:
         if node_bin:
-            rc, _, err = _run_tool([node_bin, "--check", pstr], timeout)
+            rc, _, err = run_on_file([node_bin, "--check", tool_path])
             if rc == 124:
                 errors.append({"file": pstr, "category": "timeout", "gate": "node --check", "message": err})
             elif rc != 0:
@@ -1254,7 +1284,7 @@ def _check_file(
             if suffix == ".go":
                 gofmt = _which_cached("gofmt")
                 if gofmt:
-                    rc, _, err = _run_tool([gofmt, "-e", pstr], timeout)
+                    rc, _, err = run_on_file([gofmt, "-e", tool_path])
                     if rc != 0:
                         errors.append({"file": pstr, "category": "syntax", "gate": "gofmt", "message": err})
                 else:
@@ -1262,7 +1292,7 @@ def _check_file(
             elif suffix in {".c", ".cpp", ".cc"}:
                 cc = _which_cached("clang") or _which_cached("gcc")
                 if cc:
-                    rc, _, err = _run_tool([cc, "-fsyntax-only", pstr], timeout)
+                    rc, _, err = run_on_file([cc, "-fsyntax-only", tool_path])
                     if rc != 0:
                         errors.append({"file": pstr, "category": "syntax", "gate": cc, "message": err})
                 else:
@@ -1280,7 +1310,7 @@ def _check_file(
     elif suffix in {".sh", ".bash"}:
         sh_bin = _which_cached("bash") or _which_cached("sh")
         if sh_bin:
-            rc, _, err = _run_tool([sh_bin, "-n", pstr], timeout)
+            rc, _, err = run_on_file([sh_bin, "-n", tool_path])
             if rc == 124:
                 errors.append({"file": pstr, "category": "timeout", "gate": "sh -n", "message": err})
             elif rc != 0:
@@ -1292,12 +1322,15 @@ def _check_file(
     elif suffix in {".ps1", ".psm1"}:
         ps_bin = _which_cached("pwsh") or _which_cached("powershell")
         if ps_bin:
+            # The path goes through the environment, never into the command text: PowerShell also reads
+            # U+2018, U+2019, U+201A and U+201B as quote characters, so a quoted file name could end the string
+            # and run the rest of the name as code.
             ps_cmd = (
                 "$e=$null; [void][System.Management.Automation.Language.Parser]::ParseFile("
-                f"'{pstr.replace(chr(39), chr(39)*2)}', [ref]$null, [ref]$e); "
+                "$env:SBVL_PS_FILE, [ref]$null, [ref]$e); "
                 "if ($e.Count -gt 0) { $e | ForEach-Object { [Console]::Error.WriteLine($_.ToString()) }; exit 1 }"
             )
-            rc, _, err = _run_tool([ps_bin, "-NoProfile", "-Command", ps_cmd], timeout)
+            rc, _, err = run_on_file([ps_bin, "-NoProfile", "-Command", ps_cmd], {"SBVL_PS_FILE": tool_path})
             if rc == 124:
                 errors.append({"file": pstr, "category": "timeout", "gate": "ps_parse", "message": err})
             elif rc != 0:
@@ -1324,7 +1357,7 @@ def _check_file(
         if enable_external:
             hadolint = _which_cached("hadolint")
             if hadolint:
-                rc, out, err = _run_tool([hadolint, "--failure-threshold", "warning", pstr], timeout)
+                rc, out, err = run_on_file([hadolint, "--failure-threshold", "warning", tool_path])
                 if rc != 0:
                     errors.append(
                         {"file": pstr, "category": "structural", "gate": "hadolint", "message": out or err}

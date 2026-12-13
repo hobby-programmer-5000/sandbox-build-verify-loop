@@ -201,9 +201,31 @@ def _select_distributed_sites(sites: list[dict[str, Any]], max_mutants: int) -> 
     return [pool[i] for i in chosen_idxs]
 
 
+def _safe_which(name: str) -> str | None:
+    """shutil.which without the current directory, which Windows searches before PATH.
+
+    The project under test could otherwise supply a launcher that shadows the one on PATH.
+    A current directory that is itself listed in PATH is still searched, in PATH order."""
+    found = shutil.which(name)
+    if not found or os.name != "nt" or os.path.dirname(name):
+        return found
+    here = os.path.normcase(os.path.abspath(os.curdir))
+    if os.path.normcase(os.path.dirname(os.path.abspath(found))) != here:
+        return found
+    exts = [e for e in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(os.pathsep) if e]
+    names = [name] if os.path.splitext(name)[1].lower() in {e.lower() for e in exts} else [name + e for e in exts]
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        for n in names:
+            if d and os.path.isfile(os.path.join(d, n)):
+                return os.path.join(d, n)
+    return None
+
+
 def _kill_tree(pid: int) -> None:
     if os.name == "nt":
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True, check=False)
+        # Full path: a bare name would be looked up in the current directory first.
+        taskkill = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "taskkill.exe")
+        subprocess.run([taskkill, "/T", "/F", "/PID", str(pid)], capture_output=True, check=False)
     else:
         try:
             os.killpg(os.getpgid(pid), signal.SIGKILL)
@@ -223,7 +245,7 @@ def _resolve_program(cmd: list[str]) -> list[str]:
     """On Windows, resolve cmd[0] through PATH/PATHEXT so .cmd/.bat launchers (npm, npx, pytest.cmd) start.
     Raises ValueError when such a launcher's path or arguments hold cmd.exe metacharacters (& | < > ^ %)."""
     if os.name == "nt" and cmd and not os.path.dirname(cmd[0]):
-        found = shutil.which(cmd[0])
+        found = _safe_which(cmd[0])
         if found:
             cmd = [found, *cmd[1:]]
     if os.name == "nt" and cmd and cmd[0].rstrip(" .").lower().endswith((".cmd", ".bat")):

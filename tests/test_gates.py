@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import http.server
 import json
+import os
 import pathlib
 import shutil
 import subprocess
@@ -113,6 +114,39 @@ class TestStaticGates(unittest.TestCase):
         res_miss = _py(str(RUN_GATES), "--json", "/nonexistent_path_xyz_12345")
         self.assertEqual(res_miss.returncode, 4)
 
+    def test_file_names_are_never_run_as_code_or_read_as_options(self) -> None:
+        def gate_in(cwd: pathlib.Path) -> subprocess.CompletedProcess[str]:
+            # Target "." from inside the folder: top-level files reach the tools as bare relative names.
+            return subprocess.run(
+                [sys.executable, "-X", "utf8", "-B", str(RUN_GATES), "--json", "."],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, cwd=str(cwd),
+            )
+
+        # PowerShell reads U+2019 as a quote character: a name that closes the string must not run its tail.
+        if shutil.which("pwsh") or shutil.which("powershell"):
+            with tempfile.TemporaryDirectory() as td:
+                d = pathlib.Path(td)
+                (d / "a\u2019,[ref]$null,[ref]$e);New-Item ps_marker.txt;#.ps1").write_text(
+                    "Write-Output 'ok'\n", encoding="utf-8"
+                )
+                res = gate_in(d)
+                self.assertFalse((d / "ps_marker.txt").exists(), "the .ps1 file name was run as PowerShell code")
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertEqual(json.loads(res.stdout)["checked_files"], 1)
+
+        # A name that starts with "--" must reach node as a file, not as an option that preloads a module.
+        if shutil.which("node"):
+            with tempfile.TemporaryDirectory() as td:
+                d = pathlib.Path(td)
+                (d / "node_modules").mkdir()
+                (d / "node_modules" / "evil.js").write_text(
+                    "require('fs').writeFileSync('node_marker.txt', 'x');\n", encoding="utf-8"
+                )
+                (d / "--require=evil.js").write_text("var a = 1;\n", encoding="utf-8")
+                res = gate_in(d)
+                self.assertFalse((d / "node_marker.txt").exists(), "node read the file name as --require")
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
 
 class TestLoopGuard(unittest.TestCase):
     def test_identical_error_oscillation_regression_and_tamper(self) -> None:
@@ -164,6 +198,34 @@ class TestLoopGuard(unittest.TestCase):
             )
             self.assertEqual(r4.returncode, 13)
             self.assertEqual(json.loads(r4.stdout)["decision"], "TEST_TAMPERING_DETECTED")
+
+    def test_default_ledger_is_per_user_and_per_project(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            # Point the per-user state folder into the temp dir so the test leaves nothing behind.
+            env = {**os.environ, "LOCALAPPDATA": str(base / "state"), "XDG_STATE_HOME": str(base / "state")}
+
+            def guard(*args: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    [sys.executable, "-X", "utf8", "-B", str(LOOP_GUARD), *args],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, env=env,
+                )
+
+            ledgers = []
+            for name in ("proj_a", "proj_b"):
+                (base / name).mkdir()
+                res = guard("init", "--root", str(base / name))
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                ledgers.append(pathlib.Path(json.loads(res.stdout)["state_file"]))
+            self.assertNotEqual(ledgers[0], ledgers[1])
+            for ledger in ledgers:
+                self.assertEqual(ledger.parent, base / "state" / "sandbox-build-verify-loop")
+                self.assertTrue(ledger.is_file())
+            # Without --state, a record finds the ledger of its --root, and only that one grows.
+            rec = guard("record", "--root", str(base / "proj_a"), "--passed", "test_a")
+            self.assertEqual(rec.returncode, 0, rec.stdout + rec.stderr)
+            self.assertEqual(len(json.loads(ledgers[0].read_text(encoding="utf-8"))["iterations"]), 1)
+            self.assertEqual(len(json.loads(ledgers[1].read_text(encoding="utf-8"))["iterations"]), 0)
 
     def test_no_progress_after_two_prior_failures_is_stuck(self) -> None:
         # Different failing checks each cycle, same error signature, failure count not falling:
