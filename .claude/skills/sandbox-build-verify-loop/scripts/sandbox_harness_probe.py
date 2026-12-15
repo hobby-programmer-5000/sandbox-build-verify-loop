@@ -178,13 +178,77 @@ def _tree_cpu_seconds_linux(root_pid: int) -> float | None:
     return total
 
 
+def _parse_ps_time(raw: str) -> float:
+    """Parse BSD/POSIX `ps` TIME formats (`[[DD-]HH:]MM:SS[.cc]`) into seconds."""
+    s = raw.strip()
+    days = 0
+    if "-" in s:
+        d_part, s = s.split("-", 1)
+        days = int(d_part)
+    parts = s.split(":")
+    if len(parts) == 3:
+        return days * 86400.0 + int(parts[0]) * 3600.0 + int(parts[1]) * 60.0 + float(parts[2])
+    if len(parts) == 2:
+        return days * 86400.0 + int(parts[0]) * 60.0 + float(parts[1])
+    return float(s)
+
+
+def _tree_cpu_seconds_ps(root_pid: int) -> float | None:
+    """Fallback for macOS/BSD (no /proc): walk process tree via `/bin/ps -axo pid=,ppid=,time=`."""
+    ps_bin = "/bin/ps" if os.path.isfile("/bin/ps") else shutil.which("ps")
+    if not ps_bin:
+        return None
+    r = subprocess.run(
+        [ps_bin, "-axo", "pid=,ppid=,time="],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=3,
+        check=False,
+    )
+    if r.returncode != 0:
+        return None
+    children_map: dict[int, list[int]] = {}
+    cpu_by_pid: dict[int, float] = {}
+    for line in r.stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        try:
+            pid = int(parts[0])
+            ppid = int(parts[1])
+            cpu_s = _parse_ps_time(parts[2])
+        except ValueError:
+            continue
+        children_map.setdefault(ppid, []).append(pid)
+        cpu_by_pid[pid] = cpu_s
+    if root_pid not in cpu_by_pid:
+        return None
+    total = 0.0
+    stack = [root_pid]
+    seen: set[int] = set()
+    while stack:
+        p = stack.pop()
+        if p in seen:
+            continue
+        seen.add(p)
+        total += cpu_by_pid.get(p, 0.0)
+        stack.extend(children_map.get(p, []))
+    return total
+
+
 def tree_cpu_seconds(root_pid: int) -> float | None:
     if root_pid <= 0:
         return None
     try:
         if os.name == "nt":
             return _tree_cpu_seconds_win(root_pid)
-        return _tree_cpu_seconds_linux(root_pid)
+        res = _tree_cpu_seconds_linux(root_pid)
+        if res is not None:
+            return res
+        return _tree_cpu_seconds_ps(root_pid)
     except Exception:
         return None
 
@@ -484,19 +548,20 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     combined = stdout + "\n" + stderr
     cpu_burning = recent_cpu_delta is not None and recent_cpu_delta >= 0.05
+    cpu_label = f"{recent_cpu_delta}s" if recent_cpu_delta is not None else "unavailable"
 
     if killed_reason == "STALL_HANG":
         if cpu_burning:
             diagnosis = "SILENT_CPU_BURN"
             recommended_action = (
-                f"Zero output for {last_output_age}s, BUT process tree burned {recent_cpu_delta}s CPU. "
+                f"Zero output for {last_output_age}s, BUT process tree burned {cpu_label} CPU. "
                 "Either legitimate silent heavy compute (training/LTO link — re-run with --allow-silent-cpu or flush progress) "
                 "or an unyielding CPU infinite loop; inspect code before blindly extending timeout."
             )
         else:
             diagnosis = "IDLE_DEADLOCK_HANG"
             recommended_action = (
-                f"Zero output for {last_output_age}s and ~0 CPU activity (cpu_delta={recent_cpu_delta}s). "
+                f"Zero output for {last_output_age}s and ~0 CPU activity (cpu_delta={cpu_label}). "
                 "Confirmed idle deadlock/wait/block; do NOT blindly raise timeout — inspect partial output and locks."
             )
         msg = f"Command stalled ({diagnosis}) after {stall_timeout}s silence and process tree (PID {proc.pid}) was terminated."
@@ -520,13 +585,13 @@ def cmd_run(args: argparse.Namespace) -> int:
         elif cpu_burning:
             diagnosis = "SILENT_CPU_BURN"
             recommended_action = (
-                f"No recent output before --timeout, BUT process tree burned {recent_cpu_delta}s CPU. "
+                f"No recent output before --timeout, BUT process tree burned {cpu_label} CPU. "
                 "Distinguish legitimate silent compute (use run_detached.py / --allow-silent-cpu) from a tight CPU infinite loop."
             )
         else:
             diagnosis = "IDLE_DEADLOCK_HANG"
             recommended_action = (
-                f"No recent output and ~0 CPU activity (cpu_delta={recent_cpu_delta}s) before --timeout fired. "
+                f"No recent output and ~0 CPU activity (cpu_delta={cpu_label}) before --timeout fired. "
                 "Confirmed idle deadlock/wait; do NOT blindly raise timeout — inspect partial output for locks or blocked waits."
             )
         msg = f"Command timed out after {args.timeout}s ({diagnosis}) and process tree (PID {proc.pid}) was terminated."

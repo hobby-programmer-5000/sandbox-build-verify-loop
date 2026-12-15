@@ -105,6 +105,17 @@ class TestSandboxHarnessIntelligence(unittest.TestCase):
         self.assertEqual(r_ci.returncode, 0, r_ci.stdout + r_ci.stderr)
         self.assertIn("CI_OPTIN_OK", json.loads(r_ci.stdout)["stdout"])
 
+    def test_ps_time_parser_handles_bsd_macos_and_posix_formats(self) -> None:
+        sys.path.insert(0, str(HARNESS_PROBE.parent))
+        try:
+            import sandbox_harness_probe as shp  # type: ignore[import-not-found]
+        finally:
+            sys.path.pop(0)
+        self.assertAlmostEqual(shp._parse_ps_time("0:00.85"), 0.85)
+        self.assertAlmostEqual(shp._parse_ps_time("1:23.45"), 83.45)
+        self.assertAlmostEqual(shp._parse_ps_time("02:03:04"), 7384.0)
+        self.assertAlmostEqual(shp._parse_ps_time("1-02:03:04.50"), 93784.50)
+
 
 if __name__ == "__main__":
     unittest.main()
