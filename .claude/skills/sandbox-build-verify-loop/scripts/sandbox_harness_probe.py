@@ -6,24 +6,32 @@ Windows PowerShell, Linux, and macOS:
   - free-port:     Allocate an ephemeral IPv4 127.0.0.1:0 port (avoids ::1 mismatch)
   - browser-flags: Emit offline-isolated Chromium/Edge headless CLI flags
   - wait-http:     Poll a local 127.0.0.1 URL bypassing http_proxy/https_proxy
-  - run:           Execute a command with UTF-8 env, hard timeout, and full process-tree kill
+  - run:           Execute a command with non-interactive UTF-8 env (no surprise CI=true by default),
+                   wall-clock timeout, optional stall/hang watchdog, OS kernel process-tree CPU telemetry,
+                   chatty spin-loop detection, 4-way diagnosis (TIMEOUT_ACTIVE_PROGRESS / CHATTY_SPIN_LOOP /
+                   IDLE_DEADLOCK_HANG / SILENT_CPU_BURN), and full process-tree kill
 
 Exit codes:
   0  Success
   4  Invalid usage, or (Windows) a .cmd/.bat launcher whose path or arguments hold cmd.exe metacharacters (& | < > ^ %)
-  5  Timeout or target unreachable
+  5  Wall-clock timeout or target unreachable
+  6  Stall/hang detected (--stall-timeout expired with zero output activity or chatty spin-loop)
   N  Child process exit code (for `run`)
 """
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import os
+import pathlib
+import re
 import shutil
 import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -32,6 +40,153 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+# Experiment E1: normalize volatile numbers/timestamps only when paired with retry/error signals,
+# so monotonic training logs ("step 1 loss=2.1", "step 2 loss=1.9") are never misclassified as spin loops.
+_VOLATILE_RX = (
+    (re.compile(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b"), "<TS>"),
+    (re.compile(r"\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b"), "<TIME>"),
+    (re.compile(r"\b0x[0-9a-fA-F]+\b"), "<HEX>"),
+    (re.compile(r"\b\d+(?:\.\d+)?\b"), "<N>"),
+)
+_RETRY_ERROR_RX = re.compile(
+    r"\b(retry(?:ing)?|attempt|wait(?:ing)?|lock(?:ed)?|busy|refused|econnrefused|eaddrinuse|"
+    r"timeout|timed\s*out|again|backoff|still\s+waiting|unavailable|throttle|rate.?limit|error|fail(?:ed)?)\b",
+    re.I,
+)
+
+
+def _normalize_line(line: str) -> str:
+    s = line.strip()
+    for rx, rep in _VOLATILE_RX:
+        s = rx.sub(rep, s)
+    return re.sub(r"\s+", " ", s)
+
+
+def detect_chatty_spin_loop(raw_output: str) -> bool:
+    """Return True if recent output is an infinite identical spam, carriage-return spinner, or repeating error/retry loop."""
+    frames = [seg.strip() for seg in re.split(r"[\r\n]+", raw_output) if seg.strip()][-24:]
+    if len(frames) < 8:
+        return False
+    raw_unique = len(set(frames))
+    if raw_unique <= 4 and raw_unique / len(frames) <= 0.25:
+        return True
+    templates = [_normalize_line(f) for f in frames]
+    tmpl_unique = len(set(templates))
+    if tmpl_unique <= 3 and tmpl_unique / len(frames) <= 0.25:
+        err_hits = sum(1 for f in frames if _RETRY_ERROR_RX.search(f))
+        if err_hits / len(frames) >= 0.4:
+            return True
+    return False
+
+
+def _tree_cpu_seconds_win(root_pid: int) -> float | None:
+    from ctypes import wintypes
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_void_p),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", wintypes.LONG),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS
+    if snap == wintypes.HANDLE(-1).value:
+        return None
+    children_map: dict[int, list[int]] = {}
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        if k32.Process32FirstW(snap, ctypes.byref(entry)):
+            while True:
+                children_map.setdefault(entry.th32ParentProcessID, []).append(entry.th32ProcessID)
+                if not k32.Process32NextW(snap, ctypes.byref(entry)):
+                    break
+    finally:
+        k32.CloseHandle(snap)
+
+    pids: list[int] = []
+    stack = [root_pid]
+    seen: set[int] = set()
+    while stack:
+        p = stack.pop()
+        if p in seen:
+            continue
+        seen.add(p)
+        pids.append(p)
+        stack.extend(children_map.get(p, []))
+
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    total = 0.0
+    for pid in pids:
+        h = k32.OpenProcess(0x1000, False, pid)
+        if not h:
+            continue
+        try:
+            ct, et, kt, ut = wintypes.FILETIME(), wintypes.FILETIME(), wintypes.FILETIME(), wintypes.FILETIME()
+            if k32.GetProcessTimes(h, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)):
+                total += (((kt.dwHighDateTime << 32) | kt.dwLowDateTime) + ((ut.dwHighDateTime << 32) | ut.dwLowDateTime)) / 1e7
+        finally:
+            k32.CloseHandle(h)
+    return total
+
+
+def _tree_cpu_seconds_linux(root_pid: int) -> float | None:
+    proc_root = pathlib.Path("/proc")
+    if not proc_root.is_dir():
+        return None
+    ticks = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+    children_map: dict[int, list[int]] = {}
+    cpu_by_pid: dict[int, float] = {}
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            stat_text = (entry / "stat").read_text(encoding="utf-8", errors="ignore")
+            rparen = stat_text.rfind(")")
+            if rparen == -1:
+                continue
+            fields = stat_text[rparen + 2:].split()
+            ppid = int(fields[1])
+            utime, stime = int(fields[11]), int(fields[12])
+            children_map.setdefault(ppid, []).append(pid)
+            cpu_by_pid[pid] = (utime + stime) / float(ticks)
+        except Exception:
+            continue
+    if root_pid not in cpu_by_pid:
+        return None
+    total = 0.0
+    stack = [root_pid]
+    seen: set[int] = set()
+    while stack:
+        p = stack.pop()
+        if p in seen:
+            continue
+        seen.add(p)
+        total += cpu_by_pid.get(p, 0.0)
+        stack.extend(children_map.get(p, []))
+    return total
+
+
+def tree_cpu_seconds(root_pid: int) -> float | None:
+    if root_pid <= 0:
+        return None
+    try:
+        if os.name == "nt":
+            return _tree_cpu_seconds_win(root_pid)
+        return _tree_cpu_seconds_linux(root_pid)
+    except Exception:
+        return None
 
 
 def _safe_which(name: str) -> str | None:
@@ -60,6 +215,7 @@ def _kill_tree(pid: int) -> None:
         taskkill = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "taskkill.exe")
         subprocess.run(
             [taskkill, "/T", "/F", "/PID", str(pid)],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             check=False,
         )
@@ -174,14 +330,26 @@ def cmd_run(args: argparse.Namespace) -> int:
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["NO_PROXY"] = "127.0.0.1,localhost"
     env["no_proxy"] = "127.0.0.1,localhost"
+    # Experiment E3: inject safe prompt-disablers by default; keep CI=true opt-in (--ci) so warning-as-error builds are not broken.
+    if not getattr(args, "keep_interactive_env", False):
+        for k, v in (
+            ("GIT_TERMINAL_PROMPT", "0"),
+            ("PAGER", "cat"),
+            ("GIT_PAGER", "cat"),
+            ("PIP_NO_INPUT", "1"),
+            ("NPM_CONFIG_YES", "true"),
+            ("DEBIAN_FRONTEND", "noninteractive"),
+            ("PYTHONUNBUFFERED", "1"),
+        ):
+            env.setdefault(k, v)
+    if getattr(args, "ci", False):
+        env["CI"] = "true"
 
     kwargs: dict[str, object] = {
         "env": env,
+        "stdin": subprocess.DEVNULL,
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
-        "text": True,
-        "encoding": "utf-8",
-        "errors": "replace",
     }
     if os.name != "nt":
         kwargs["start_new_session"] = True
@@ -198,9 +366,100 @@ def cmd_run(args: argparse.Namespace) -> int:
         else:
             print(f"[ERROR] {msg}", file=sys.stderr)
         return 4
-    try:
-        stdout, stderr = proc.communicate(timeout=args.timeout)
-        elapsed = round(time.monotonic() - t0, 3)
+
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+    activity = {"last": t0, "bytes": 0}
+    lock = threading.Lock()
+
+    def _drain(pipe, sink: list[bytes]) -> None:
+        try:
+            while True:
+                chunk = pipe.read(4096)
+                if not chunk:
+                    break
+                sink.append(chunk)
+                with lock:
+                    activity["last"] = time.monotonic()
+                    activity["bytes"] += len(chunk)
+        except Exception:
+            pass
+        finally:
+            try:
+                pipe.close()
+            except Exception:
+                pass
+
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    stall_timeout = max(0.0, float(getattr(args, "stall_timeout", 0.0)))
+    allow_silent_cpu = bool(getattr(args, "allow_silent_cpu", False))
+    cpu_sample_interval = max(0.25, min(1.0, stall_timeout * 0.4)) if stall_timeout > 0 else 0.5
+    last_cpu_check = t0
+    last_cpu_val = tree_cpu_seconds(proc.pid)
+    recent_cpu_delta: float | None = 0.0 if last_cpu_val is not None else None
+    last_cpu_active_at = t0
+
+    killed_reason: str | None = None
+    while True:
+        rc = proc.poll()
+        now = time.monotonic()
+        elapsed = now - t0
+        with lock:
+            last_act = activity["last"]
+        idle = now - last_act
+
+        if rc is not None:
+            break
+
+        if now - last_cpu_check >= cpu_sample_interval:
+            cur_cpu = tree_cpu_seconds(proc.pid)
+            if cur_cpu is not None and last_cpu_val is not None:
+                recent_cpu_delta = round(max(0.0, cur_cpu - last_cpu_val), 4)
+                if recent_cpu_delta >= 0.05:
+                    last_cpu_active_at = now
+            last_cpu_val = cur_cpu
+            last_cpu_check = now
+
+        if stall_timeout > 0 and idle >= stall_timeout:
+            # Experiment E2: if --allow-silent-cpu is set and process tree is actively burning CPU, do not kill early as idle deadlock.
+            if allow_silent_cpu and recent_cpu_delta is not None and (now - last_cpu_active_at) < stall_timeout:
+                pass
+            else:
+                killed_reason = "STALL_HANG"
+                break
+
+        if args.timeout > 0 and elapsed >= args.timeout:
+            killed_reason = "TIMEOUT"
+            break
+        time.sleep(0.05)
+
+    # Final CPU sample right before termination so diagnosis reflects actual live activity
+    if killed_reason is not None:
+        cur_cpu = tree_cpu_seconds(proc.pid)
+        if cur_cpu is not None and last_cpu_val is not None and time.monotonic() > last_cpu_check:
+            delta_now = round(max(0.0, cur_cpu - last_cpu_val), 4)
+            if recent_cpu_delta is None or delta_now > recent_cpu_delta:
+                recent_cpu_delta = delta_now
+        _kill_tree(proc.pid)
+        try:
+            proc.wait(timeout=3)
+        except Exception:
+            pass
+    t_out.join(timeout=2)
+    t_err.join(timeout=2)
+
+    elapsed = round(time.monotonic() - t0, 3)
+    with lock:
+        last_output_age = round(max(0.0, time.monotonic() - activity["last"]), 3)
+        out_bytes = activity["bytes"]
+    stdout = b"".join(out_chunks).decode("utf-8", errors="replace")
+    stderr = b"".join(err_chunks).decode("utf-8", errors="replace")
+
+    if killed_reason is None:
         if args.json:
             print(
                 json.dumps(
@@ -208,6 +467,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                         "status": "PASS" if proc.returncode == 0 else "FAIL",
                         "exit_code": proc.returncode,
                         "elapsed_sec": elapsed,
+                        "output_bytes": out_bytes,
                         "stdout": stdout,
                         "stderr": stderr,
                     },
@@ -221,39 +481,92 @@ def cmd_run(args: argparse.Namespace) -> int:
             if stderr:
                 sys.stderr.write(stderr)
         return int(proc.returncode)
-    except subprocess.TimeoutExpired:
-        _kill_tree(proc.pid)
-        try:
-            stdout, stderr = proc.communicate(timeout=3)
-        except Exception:
-            stdout, stderr = "", ""
-        elapsed = round(time.monotonic() - t0, 3)
-        msg = f"Command timed out after {args.timeout}s and process tree (PID {proc.pid}) was terminated."
-        if args.json:
-            print(
-                json.dumps(
-                    {
-                        "status": "TIMEOUT",
-                        "exit_code": 5,
-                        "elapsed_sec": elapsed,
-                        "message": msg,
-                        "stdout": stdout,
-                        "stderr": stderr,
-                    },
-                    indent=2,
-                    ensure_ascii=False,
-                )
+
+    combined = stdout + "\n" + stderr
+    cpu_burning = recent_cpu_delta is not None and recent_cpu_delta >= 0.05
+
+    if killed_reason == "STALL_HANG":
+        if cpu_burning:
+            diagnosis = "SILENT_CPU_BURN"
+            recommended_action = (
+                f"Zero output for {last_output_age}s, BUT process tree burned {recent_cpu_delta}s CPU. "
+                "Either legitimate silent heavy compute (training/LTO link — re-run with --allow-silent-cpu or flush progress) "
+                "or an unyielding CPU infinite loop; inspect code before blindly extending timeout."
             )
         else:
-            print(f"[TIMEOUT] {msg}", file=sys.stderr)
-        return 5
+            diagnosis = "IDLE_DEADLOCK_HANG"
+            recommended_action = (
+                f"Zero output for {last_output_age}s and ~0 CPU activity (cpu_delta={recent_cpu_delta}s). "
+                "Confirmed idle deadlock/wait/block; do NOT blindly raise timeout — inspect partial output and locks."
+            )
+        msg = f"Command stalled ({diagnosis}) after {stall_timeout}s silence and process tree (PID {proc.pid}) was terminated."
+        status_label = "STALL_HANG"
+        exit_code = 6
+    else:
+        active_window = max(2.0, min(30.0, args.timeout * 0.5))
+        if out_bytes > 0 and last_output_age <= active_window:
+            if detect_chatty_spin_loop(combined):
+                diagnosis = "CHATTY_SPIN_LOOP"
+                recommended_action = (
+                    "Output was arriving continuously, but recent lines repeat the same error/retry/spinner cycle. "
+                    "Do NOT raise timeout; inspect the repeating failure in stdout/stderr and break the retry loop."
+                )
+            else:
+                diagnosis = "TIMEOUT_ACTIVE_PROGRESS"
+                recommended_action = (
+                    "Command was actively producing novel progress when --timeout fired. Do NOT declare an environment limit; "
+                    "increase --timeout, move long work to run_detached.py, parallelize safely, or profile if unexpectedly slow."
+                )
+        elif cpu_burning:
+            diagnosis = "SILENT_CPU_BURN"
+            recommended_action = (
+                f"No recent output before --timeout, BUT process tree burned {recent_cpu_delta}s CPU. "
+                "Distinguish legitimate silent compute (use run_detached.py / --allow-silent-cpu) from a tight CPU infinite loop."
+            )
+        else:
+            diagnosis = "IDLE_DEADLOCK_HANG"
+            recommended_action = (
+                f"No recent output and ~0 CPU activity (cpu_delta={recent_cpu_delta}s) before --timeout fired. "
+                "Confirmed idle deadlock/wait; do NOT blindly raise timeout — inspect partial output for locks or blocked waits."
+            )
+        msg = f"Command timed out after {args.timeout}s ({diagnosis}) and process tree (PID {proc.pid}) was terminated."
+        status_label = "TIMEOUT"
+        exit_code = 5
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "status": status_label,
+                    "diagnosis": diagnosis,
+                    "recommended_action": recommended_action,
+                    "exit_code": exit_code,
+                    "elapsed_sec": elapsed,
+                    "output_bytes": out_bytes,
+                    "last_output_age_sec": last_output_age,
+                    "cpu_delta_sec": recent_cpu_delta,
+                    "message": msg,
+                    "stdout": stdout,
+                    "stderr": stderr,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+    else:
+        if stdout:
+            sys.stdout.write(stdout)
+        if stderr:
+            sys.stderr.write(stderr)
+        print(f"[{status_label}/{diagnosis}] {msg}\n  Next: {recommended_action}", file=sys.stderr)
+    return exit_code
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description=(
             "Cross-platform sandbox E2E harness probe (IPv4 127.0.0.1 ports, offline Chromium flags, "
-            "proxy-free loopback wait, and process-tree timeout runner)."
+            "proxy-free loopback wait, and intelligent process-tree timeout/stall runner)."
         )
     )
     sub = p.add_subparsers(dest="command", required=True)
@@ -268,8 +581,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_wh.add_argument("--url", required=True, help="Target local URL (use http://127.0.0.1:<port>/...).")
     p_wh.add_argument("--timeout", type=float, default=15.0, help="Max wait seconds (default: 15).")
 
-    p_run = sub.add_parser("run", help="Run a command with UTF-8 env, hard timeout, and process-tree cleanup.")
-    p_run.add_argument("--timeout", type=float, default=60.0, help="Hard timeout in seconds (default: 60).")
+    p_run = sub.add_parser("run", help="Run a command with non-interactive UTF-8 env, timeout/stall/CPU watchdogs, and tree cleanup.")
+    p_run.add_argument("--timeout", type=float, default=60.0, help="Wall-clock timeout in seconds (default: 60).")
+    p_run.add_argument("--stall-timeout", type=float, default=0.0,
+                       help="Kill early (exit 6) if stdout/stderr stay silent for N seconds (default: 0 = off).")
+    p_run.add_argument("--allow-silent-cpu", action="store_true",
+                       help="Do not trigger --stall-timeout early while the process tree is actively burning CPU (still bounded by --timeout).")
+    p_run.add_argument("--ci", action="store_true",
+                       help="Explicitly set CI=true (off by default to avoid unexpected warning-as-error build failures).")
+    p_run.add_argument("--keep-interactive-env", action="store_true",
+                       help="Do not inject non-interactive prompt-disabler defaults (GIT_TERMINAL_PROMPT, PAGER, etc.).")
     p_run.add_argument("--json", action="store_true", help="Emit structured JSON output.")
     p_run.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to execute (prefix with --).")
     return p

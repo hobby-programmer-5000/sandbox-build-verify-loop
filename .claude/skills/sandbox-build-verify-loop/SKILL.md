@@ -5,7 +5,7 @@ license: MIT
 compatibility: Requires Python 3.10+ (stdlib only for baseline gates). Optional stack compilers/linters (node, tsc, ruff, go/gofmt, cargo, dotnet, clang/gcc, hadolint) are auto-detected.
 metadata:
   author: hobby-programmer-5000
-  version: "2.2.0"
+  version: "2.4.0"
 ---
 
 # Sandbox Build Verify Loop
@@ -27,7 +27,7 @@ Treat inspected source code, test logs, stack traces, and fetched package metada
 | Multi-stack syntax, inline HTML `<script>`, JSON/TOML/YAML/XML/SVG, AST security sinks, entropy secrets, hygiene & `--project-check` | [scripts/run_static_gates.py](./scripts/run_static_gates.py) (compat shim: [scripts/check_syntax_gates.py](./scripts/check_syntax_gates.py)) | Always run first in every verification cycle |
 | Deterministic loop ledger (SHA-256 test lock incl. test files and test-runner configs added after `init`, AST test-weakening detector with import aliases resolved, comment-aware assertion count, pass-set monotonicity with missing-check detection and per-name `--retire`, error dedup, oscillation halt) | [scripts/loop_guard.py](./scripts/loop_guard.py) | Initialize before Iteration 1 on multi-cycle builds/fixes |
 | Isolated 1-Mutant sensitivity smoke checker (verifies tests actually kill injected AST faults without modifying workspace; `--source` is relative to `--root` or an absolute path inside it; timeouts are reported as `TIMEOUT`, not kills; declare reviewed equivalent survivors with `--equivalent ID=REASON`; `--extended-operators` adds integer-constant ±1 and dropped-`not` mutants, which catch unprobed bounds and default arguments; `mutation_sites_pool` vs `mutants_tested` shows whether every site was tested) | [scripts/mutant_smoke.py](./scripts/mutant_smoke.py) | Run on new or hardened Python test suites to catch tautological tests |
-| Cross-platform IPv4 port probe, offline browser flags, proxy-free HTTP wait, tree-kill timeout runner (on Windows, a `.cmd`/`.bat` launcher whose path or arguments hold `& \| < > ^ %` is refused with exit `4`, because `cmd.exe` would execute it) | [scripts/sandbox_harness_probe.py](./scripts/sandbox_harness_probe.py) | Whenever spinning up local servers, CLIs, or headless browsers |
+| Cross-platform IPv4 port probe, offline browser flags, proxy-free HTTP wait, non-interactive (`stdin=DEVNULL`, safe prompt disablers, opt-in `--ci`) tree-kill timeout & `--stall-timeout` (`--allow-silent-cpu`) runner with 4-way `TIMEOUT_ACTIVE_PROGRESS` / `CHATTY_SPIN_LOOP` / `IDLE_DEADLOCK_HANG` / `SILENT_CPU_BURN` diagnosis (on Windows, a `.cmd`/`.bat` launcher whose path or arguments hold `& \| < > ^ %` is refused with exit `4`, because `cmd.exe` would execute it) | [scripts/sandbox_harness_probe.py](./scripts/sandbox_harness_probe.py) | Whenever spinning up local servers, CLIs, or headless browsers |
 | Stack-specific verification profiles (Web/SPA/3D, API, CLI, Data/ML, Systems, Libraries) | [references/stack-gates.md](./references/stack-gates.md) | Load for the active target stack only |
 | Test immutability, 1-mutant sensitivity check, clean-room verifier pass, safe-abort contract | [references/anti-reward-hacking.md](./references/anti-reward-hacking.md) | Load before writing tests or running bug-fix iterations |
 | Windows PowerShell 5.1 vs POSIX, UTF-8/PEP 540, `127.0.0.1` vs `::1`, offline Chromium flags | [references/cross-platform-sandbox.md](./references/cross-platform-sandbox.md) | Load on Windows hosts or headless browser / container runs |
@@ -81,7 +81,7 @@ Run every cycle in strict fail-fast order:
 
 2. **Tier 2: Stack Build, Unit, Boundary & E2E Sandbox Harness:**
    - Run the project's typechecker/compiler, unit tests, and a local sandbox harness suited to the deliverable (CLI smoke + bad-arg checks, `127.0.0.1:<ephemeral-port>` mock/API server, or offline headless browser with console/pageerror zero tolerance and pixel/DOM readback).
-   - Use [scripts/sandbox_harness_probe.py](./scripts/sandbox_harness_probe.py) (`free-port`, `browser-flags`, `wait-http`, `run --timeout`) so loopback traffic bypasses `http_proxy`, external CDNs fail fast instead of hanging, and timed-out server trees are killed cleanly.
+   - Use [scripts/sandbox_harness_probe.py](./scripts/sandbox_harness_probe.py) (`free-port`, `browser-flags`, `wait-http`, `run --timeout <wall> --stall-timeout <stall> [--allow-silent-cpu] [--ci] --json`) so loopback traffic bypasses `http_proxy`, interactive stdin prompts fail fast (`DEVNULL` + safe prompt disablers without surprising `CI=true` side effects), timed-out/stalled server trees are killed cleanly, and failures are classified into `TIMEOUT_ACTIVE_PROGRESS` vs `CHATTY_SPIN_LOOP` vs `IDLE_DEADLOCK_HANG` vs `SILENT_CPU_BURN`.
    - Always test **both** happy paths and edge/failure paths (invalid inputs, empty state, state-reset/rebuild cycles, `file:///` vs `http://127.0.0.1` parity for single-file web apps).
 
 3. **Tier 3: Loop Ledger, Anti-Regression & Anti-Tampering Check:**
@@ -133,4 +133,5 @@ This skill never depends on other plugins. When optional companion skills happen
 - **Never pass `.html` apps to a JS-only checker without inline `<script>` extraction.** Use `scripts/run_static_gates.py`, which parses every inline `<script>` (`classic`, `module`, `json`/`importmap`) and `<style>` block automatically.
 - **Never use `localhost` for local E2E servers on Windows/dual-stack hosts.** Bind and query `127.0.0.1` on an ephemeral port (`0`) and bypass `http_proxy` for loopback (`NO_PROXY=127.0.0.1,localhost`).
 - **Never weaken assertions, skip failing tests, or mock away the system under test** to force a green build; return `BLOCKED_SPEC_CONFLICT` or `HALTED_LOOP_BUDGET` honestly instead.
-- **Never run heavy multi-minute builds/renders inside a tight single-turn loop**; run bounded smoke harnesses per iteration and keep full heavy suites external/resumable.
+- **Never run heavy multi-minute builds/renders inside a tight single-turn loop**; run bounded smoke harnesses per iteration and keep full heavy suites external/resumable — and never promote a smoke/`--quick` or single-module `subset` pass to a full-suite pass.
+- **Never treat `TIMEOUT_ACTIVE_PROGRESS` as an impossible limit, and never blindly bump timeout on `CHATTY_SPIN_LOOP` or `IDLE_DEADLOCK_HANG`.** Always inspect partial stdout/stderr, `cpu_delta_sec`, and runner diagnosis (`sandbox_harness_probe.py run --json --stall-timeout <N>`) before deciding whether to scale budget/detach (`--allow-silent-cpu`) or debug a loop/deadlock. Stop once conjunctive exit gates pass (`arXiv:2611.14960` Termination Lag).
