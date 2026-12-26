@@ -26,12 +26,13 @@ import os
 import pathlib
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import tokenize
 import xml.etree.ElementTree as ET
-from typing import Any
+from typing import Any, Callable
 
 try:
     import tomllib  # Python 3.11+
@@ -300,6 +301,32 @@ def _which_cached(name: str) -> str | None:
     return _safe_which(name)
 
 
+@functools.lru_cache(maxsize=1)
+def _find_shell() -> str | None:
+    """bash or sh. On Windows not the WSL launcher (`bash.exe` in System32 or WindowsApps): it starts Linux, which
+    cannot open a Windows path. Git's own bash is looked for next to `git` and in its install folder."""
+    if os.name != "nt":
+        return _which_cached("bash") or _which_cached("sh")
+    system = os.path.normcase(os.environ.get("SystemRoot", r"C:\Windows"))
+    folders = []
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        d = os.path.normcase(os.path.normpath(d.strip('"'))) if d.strip('" ') else ""
+        if os.path.isabs(d) and not d.startswith(system + os.sep) and os.path.basename(d) != "windowsapps":
+            folders.append(d)
+    git = _which_cached("git")
+    if git:
+        folders.append(os.path.join(os.path.dirname(os.path.dirname(git)), "bin"))
+    for var in ("ProgramFiles", "ProgramW6432", "LocalAppData"):
+        base = os.environ.get(var)
+        if base:
+            folders.append(os.path.join(base, *(["Programs"] if var == "LocalAppData" else []), "Git", "bin"))
+    for name in ("bash.exe", "sh.exe"):
+        for d in folders:
+            if os.path.isfile(os.path.join(d, name)):
+                return os.path.join(d, name)
+    return None
+
+
 def _clean_env() -> dict[str, str]:
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
@@ -308,40 +335,65 @@ def _clean_env() -> dict[str, str]:
     return env
 
 
-def _run_tool(cmd: list[str], timeout: int, extra_env: dict[str, str] | None = None) -> tuple[int, str, str]:
+def _kill_tree(pid: int) -> None:
+    if os.name == "nt":
+        # Full path: a bare name would be looked up in the current directory first.
+        taskkill = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "taskkill.exe")
+        subprocess.run([taskkill, "/T", "/F", "/PID", str(pid)], capture_output=True, check=False)
+    else:
+        try:
+            os.killpg(pid, signal.SIGKILL)  # the tool leads its own session: see `_run_tool`
+        except OSError:
+            pass
+
+
+def _run_tool(
+    cmd: list[str], timeout: int, extra_env: dict[str, str] | None = None, cwd: str | None = None
+) -> tuple[int, str, str]:
+    """Run a tool; return (exit code, stdout, stderr). At the time limit its whole process tree is ended (124): a
+    `.cmd` launcher or a shell script leaves the real program behind when only the launcher is killed. The output goes
+    to files, not pipes, so a process that outlives the tool cannot keep the gate waiting."""
     env = _clean_env()
     if extra_env:
         env.update(extra_env)
-    try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            env=env,
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        proc = subprocess.Popen(
+            cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=err, env=env, cwd=cwd, start_new_session=os.name != "nt"
         )
-        return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
-    except subprocess.TimeoutExpired:
-        return 124, "", f"Command timed out after {timeout}s: {' '.join(cmd)}"
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_tree(proc.pid)
+            proc.kill()
+            proc.wait()
+            return 124, "", f"Command timed out after {timeout}s: {' '.join(cmd)}"
+        except BaseException:  # Ctrl+C: the tool is not in the terminal's process group on POSIX
+            _kill_tree(proc.pid)
+            raise
+        texts = []
+        for stream in (out, err):
+            stream.seek(0)
+            raw = stream.read().decode("utf-8", errors="replace")
+            texts.append(raw.replace("\r\n", "\n").replace("\r", "\n").strip())
+    return proc.returncode, texts[0], texts[1]
 
 
-# A `/` after one of these characters (or one of the keywords below) starts a JS/TS regex literal, not a division.
+# A `/` after one of these characters (or after `=>`, or one of the keywords below) starts a JS/TS regex literal, not
+# a division.
 _REGEX_PRECEDERS = set("(,=:[!&|?{};+-*%~^")
 _REGEX_KEYWORDS = frozenset({"return", "typeof", "case", "do", "else", "in", "of", "new", "delete", "void", "throw", "yield", "await"})
 
 
-def _regex_literal_end(text: str, i: int) -> int:
-    """If text[i] == '/' opens a regex literal, return the index just past it (incl. flags), else -1."""
-    j = i - 1
-    while j >= 0 and text[j] in " \t":
-        j -= 1
-    if j >= 0 and text[j] not in _REGEX_PRECEDERS and text[j] != "\n":
-        k = j
+def _regex_literal_end(text: str, i: int, last: int) -> int:
+    """If text[i] == '/' opens a regex literal, return the index just past it (incl. flags), else -1. `last` is the
+    index of the last character of code before it (-1: none)."""
+    if last >= 0 and text[last] not in _REGEX_PRECEDERS and not (text[last] == ">" and text[last - 1 : last] == "="):
+        k = last
         while k >= 0 and (text[k].isalnum() or text[k] in "_$"):
             k -= 1
-        if text[k + 1 : j + 1] not in _REGEX_KEYWORDS:
+        # On a new line it is a regex statement, unless a space follows: `\n  / (a + b)` goes on dividing.
+        new_line = "\n" in text[last + 1 : i] and text[i + 1 : i + 2] not in (" ", "\t")
+        if text[k + 1 : last + 1] not in _REGEX_KEYWORDS and not new_line:
             return -1
     n = len(text)
     k = i + 1
@@ -366,113 +418,265 @@ def _regex_literal_end(text: str, i: int) -> int:
     return -1
 
 
-def _check_balanced_delimiters(text: str, *, allow_angle: bool = False, lang: str = "") -> str | None:
-    """Fast lexer-aware brace/bracket/paren balance checker ignoring strings, // /* */ comments, Rust lifetimes,
-    JS/TS regex literals (lang "js") and C# verbatim strings @"..." (lang "cs")."""
-    stack: list[tuple[str, int]] = []
-    pairs = {")": "(", "]": "[", "}": "{"}
-    openers = set(pairs.values())
-    is_rust = lang == "rust"
-    is_js = lang == "js"
-    is_cs = lang == "cs"
-    i = 0
-    n = len(text)
-    line = 1
-    while i < n:
-        ch = text[i]
-        if ch == "\n":
-            line += 1
-            i += 1
+# Delimiter check: one scanner reads every language, and `_SYNTAX` says what is not code in each. A row is an ordered
+# list of (kind, regex); at each position the first match wins:
+#   note       comments and other text that is dropped
+#   nested     opens a block comment that may hold block comments
+#   lit        literals that are dropped whole: strings, char literals, numbers with digit separators
+#   text       opens a string with code in it. A third item finds the next stop inside: an `esc`ape, a `hole` that
+#              opens an expression (`${` in JS and Kotlin, `{` in C#; it is checked like other code), or the `end`
+#   open       opens a comment or string that never ends (it comes after the regex of the complete one): an error
+#   directive  #if ... #else ... #endif lines
+#   slash      a `/` that may open a regex literal
+_ESC = r"\\(?:\r\n|[\s\S])"  # a backslash escape, or a line continuation
+
+
+def _quoted(quote: str, *, lines: bool = False, doubled: bool = False) -> str:
+    """A string with backslash escapes, on one line unless `lines`; `doubled`: a doubled quote is an escape too."""
+    plain = rf"[^{quote}\\]*" if lines else rf"[^{quote}\\\n]*"
+    return rf"{quote}{plain}(?:(?:{_ESC}{'|' + quote * 2 if doubled else ''}){plain})*{quote}"
+
+
+_BLOCK_COMMENT = [("note", r"/\*[\s\S]*?\*/"), ("open", r"/\*")]
+_LINE_COMMENT = ("note", r"//[^\n]*")
+_BACKTICKS = [("lit", _quoted("`", lines=True)), ("open", "`")]
+# Strings and chars on one line. A quote with no partner on its line drops the rest of the line.
+_QUOTES = [("lit", _quoted('"')), ("lit", _quoted("'")), ("lit", rf"[\"'][^\\\n]*(?:{_ESC}[^\\\n]*)*")]
+_C_LINES = [("directive", r"^[ \t]*#[ \t]*(?:if|ifdef|ifndef|elif\w*|else|endif)\b"
+                          r"(?:[ \t]*(?:0|1|true|false)[ \t]*(?=/[/*]|\r?$))?"),
+            ("note", r"^[ \t]*#[ \t]*(?:error|warning|region|endregion)\b[^\n]*")]
+_SQL_NOTES = [*_BLOCK_COMMENT, _LINE_COMMENT, ("note", r"--[^\n]*"), ("note", r"^[ \t]*#(?=\s)[^\n]*"),
+              ("note", r"^(?:REM(?:ARK)?|PROMPT)[ \t][^\n]*")]  # the last one: SQL*Plus
+_SYNTAX: dict[str, list[tuple[str, ...]]] = {
+    "css": [
+        *_BLOCK_COMMENT, ("note", r"(?<!:)//[^\n]*"),
+        # url(https://a.b/c) without quotes; a backslash escapes outside strings too (.w-\[10px\])
+        ("lit", r"""(?<![\w-])(?i:url)\(\s*(?=[^\s"'()])[^\\()"'\s]*(?:\\[^\n][^\\()"'\s]*)*\s*\)"""), ("lit", r"\\[^\n]"),
+        *_QUOTES, *_BACKTICKS,
+    ],
+    "js": [
+        *_BLOCK_COMMENT, _LINE_COMMENT, *_QUOTES, ("text", "`", rf"(?P<esc>{_ESC})|(?P<hole>\$\{{)|(?P<end>`)"),
+        ("slash", "/"),
+    ],
+    "java": [
+        *_BLOCK_COMMENT, _LINE_COMMENT, ("lit", rf'"""[^"\\]*(?:(?:{_ESC}|"(?!""))[^"\\]*)*"""'), ("open", '"""'),
+        *_QUOTES, *_BACKTICKS,
+    ],
+    "kotlin": [
+        ("nested", r"/\*"), _LINE_COMMENT, ("text", '"""', r'(?P<hole>\$\{)|(?P<end>"{3,})'),
+        ("text", '"', rf'(?P<esc>{_ESC})|(?P<hole>\$\{{)|(?P<end>"|(?=\n)|\Z)'), *_QUOTES, *_BACKTICKS,
+    ],
+    "cs": [
+        *_C_LINES, *_BLOCK_COMMENT, _LINE_COMMENT, ("lit", r'(?<!@)\$*(?P<fence>"{3,})(?!")[\s\S]*?(?P=fence)'),
+        ("text", r'(?:\$@|@\$)"', r'(?P<esc>""|\{\{|\}\})|(?P<hole>\{)|(?P<end>")'),
+        ("lit", r'@"[^"]*(?:""[^"]*)*"'), ("open", r'@"|(?<!@)"""'),
+        ("text", r'\$"', rf'(?P<esc>{_ESC}|\{{\{{|\}}\}})|(?P<hole>\{{)|(?P<end>"|(?=\n)|\Z)'), *_QUOTES, *_BACKTICKS,
+    ],
+    "go": [*_BLOCK_COMMENT, _LINE_COMMENT, *_QUOTES, ("lit", r"`[^`]*`"), ("open", "`")],
+    "rust": [
+        ("nested", r"/\*"), _LINE_COMMENT, ("lit", r'(?<!\w)[bc]?r(?P<fence>#*)"[\s\S]*?"(?P=fence)'),
+        ("lit", _quoted('"', lines=True)), ("open", '"'),
+        # char literals, then lifetimes ('a, 'static, '_)
+        ("lit", r"'(?:\\(?:u\{[^}\n]*\}|x\w\w|[^\n])|[^\\'\n])'"), ("lit", r"'\w+"), *_BACKTICKS,
+    ],
+    "c": [
+        *_C_LINES, *_BLOCK_COMMENT, _LINE_COMMENT,
+        # R"tag(...)tag" and numbers, whose digits may be separated by quotes: 1'000
+        ("lit", r'(?<![A-Za-z0-9_])(?:u8|[uUL])?R"(?P<fence>[^()\\\s"]{0,16})\([\s\S]*?\)(?P=fence)"'),
+        ("lit", r"(?<![\w.])\d(?:'?[\w.])*"), *_QUOTES, *_BACKTICKS,
+    ],
+    # Standard SQL: a quote inside a string is doubled and a backslash is an ordinary character.
+    "sql": [
+        *_SQL_NOTES,
+        # a one-line $$text$$ or $tag$text$tag$, unless it is a function body
+        ("lit", r"(?<!\bAS\s)(?<!\bDO\s)\$(?P<fence>\w*)\$[^\n]{0,4000}?\$(?P=fence)\$"),
+        ("lit", r"(?<![\w$])E" + _quoted("'", lines=True, doubled=True)), ("lit", r"'[^']*(?:''[^']*)*'"), ("open", "'"),
+        ("lit", r'"[^"\n]*(?:"|$)'), *_BACKTICKS,
+    ],
+    # MySQL and MariaDB: a backslash escapes in strings and `#` starts a comment. See `_check_sql_delimiters`.
+    "mysql": [
+        *_SQL_NOTES, ("note", r"(?<!\S)#(?=\s)[^\n]*"), ("lit", _quoted("'", lines=True, doubled=True)), ("open", "'"),
+        ("lit", _quoted('"', lines=True, doubled=True)), ("open", '"'), *_BACKTICKS,
+    ],
+}
+_SUFFIX_SYNTAX = {".go": "go", ".rs": "rust", ".cs": "cs", ".java": "java", ".kt": "kotlin",
+                  ".c": "c", ".h": "c", ".cpp": "c", ".hpp": "c", ".cc": "c"}
+_DIRECTIVE_RX = re.compile(r"#[ \t]*(if|el|endif)\w*[ \t]*(0|1|true|false)?")
+_COMMENT_EDGE_RX = re.compile(r"/\*|\*/")
+_CLOSERS = {")": "(", "]": "[", "}": "{"}
+
+
+@functools.lru_cache(maxsize=None)
+def _scanner(lang: str) -> tuple[re.Pattern[str], dict[str, re.Pattern[str]]]:
+    """Compile a row of `_SYNTAX`: the regex of everything the scanner stops at (group names are kind_index), and the
+    stops inside each `text`."""
+    row = [*_SYNTAX[lang], ("bracket", r"[()\[\]{}]")]
+    rx = re.compile("|".join(f"(?P<{item[0]}_{i}>{item[1]})" for i, item in enumerate(row)),
+                    re.M | (re.I if lang in {"sql", "mysql"} else 0))
+    return rx, {f"text_{i}": re.compile(item[2]) for i, item in enumerate(row) if item[0] == "text"}
+
+
+class _Mismatch(Exception):
+    """A closing bracket meets another kind of opener: (closer, its index, opener, its index)."""
+
+
+class _Brackets:
+    """The brackets of one stretch of code: closers whose opener comes before it, and openers still open at its end.
+    An opener is (token, its index, the string it is a hole of: its start and stops, or None)."""
+
+    def __init__(self, *, dead: bool = False) -> None:
+        self.closed: list[tuple[str, int]] = []
+        self.opened: list[tuple[str, int, Any]] = []
+        self.dead = dead  # inside `#if 0`: not compiled, so nothing in it is an error
+
+    def close(self, ch: str, at: int) -> Any:
+        """Close the innermost opener; return the string to go on reading when that ends a hole."""
+        if not self.opened:
+            self.closed.append((ch, at))
+            return None
+        token, token_at, string = self.opened.pop()
+        if token[-1] != _CLOSERS[ch] and not self.dead:
+            raise _Mismatch(ch, at, token, token_at)
+        return string if ch == "}" else None
+
+    def add(self, other: _Brackets) -> None:
+        """Append the stretch that follows."""
+        for ch, at in other.closed:
+            self.close(ch, at)
+        self.opened.extend(other.opened)
+
+
+def _join_branches(branches: list[_Brackets]) -> _Brackets:
+    """What `#if ... #else ... #endif` does to the brackets around it. Only one branch is compiled, so branches that
+    leave the same brackets open or closed count once. Branches that differ are added up: such a block usually has a
+    counterpart further down that adds up to the opposite."""
+    live = [b for b in branches if not b.dead and (b.closed or b.opened)]
+    shapes = {("".join(c[0] for c in b.closed), "".join(o[0] for o in b.opened)) for b in live}
+    if len(shapes) > 1:
+        total = _Brackets()
+        try:
+            for b in live:
+                total.add(b)
+            return total
+        except _Mismatch:
+            pass  # not such a pair: go on with the first branch
+    return live[0] if live else _Brackets()
+
+
+def _check_balanced_delimiters(text: str, lang: str) -> str | None:
+    """Brace/bracket/paren balance of code, without the comments, strings and other literals of `_SYNTAX[lang]`."""
+    try:
+        return _scan_delimiters(text, lang)
+    except _Mismatch as exc:
+        ch, at, token, token_at = exc.args
+        return (f"Mismatched '{ch}' at line {_line_of(text, at)} "
+                f"(expected closing for '{token}' from line {_line_of(text, token_at)})")
+
+
+def _line_of(text: str, at: int) -> int:
+    return text.count("\n", 0, at) + 1
+
+
+def _scan_delimiters(text: str, lang: str) -> str | None:
+    rx, stops = _scanner(lang)
+    here = _Brackets()
+    around: list[tuple[_Brackets, list[_Brackets], bool]] = []  # per open #if: code before it, branches, is it `#if 1`
+    last = -1  # index of the last character of code before the current one (for JS regex literals)
+    pos = 0
+    while True:
+        m = rx.search(text, pos)
+        if m is None:
+            break
+        group = m.lastgroup or ""
+        kind = group.partition("_")[0]
+        start = m.start()
+        if lang == "js":
+            code = text[pos:start].rstrip()
+            last = pos + len(code) - 1 if code else last
+        pos = m.end()
+        if kind == "note":
             continue
-        # C# verbatim / interpolated verbatim strings: @"...", @$"..." and $@"..." (the `$` is an ordinary
-        # character here); "" is the only escape
-        if is_cs and (text.startswith('@"', i) or text.startswith('@$"', i)):
-            k = text.index('"', i) + 1
-            while k < n:
-                if text[k] == '"':
-                    if k + 1 < n and text[k + 1] == '"':
-                        k += 2
-                        continue
-                    break
-                k += 1
-            line += text.count("\n", i, k)
-            i = k + 1
+        if kind == "open":
+            what = {"/*": "block comment", "`": "template literal"}.get(m.group(), "string")
+            return f"Unclosed {what} starting at line {_line_of(text, start)}"
+        if kind == "nested":
+            depth = 1
+            while depth:
+                edge = _COMMENT_EDGE_RX.search(text, pos)
+                if edge is None:
+                    return f"Unclosed block comment starting at line {_line_of(text, start)}"
+                depth += 1 if edge.group() == "/*" else -1
+                pos = edge.end()
             continue
-        # Line comment //
-        if ch == "/" and i + 1 < n and text[i + 1] == "/":
-            nl = text.find("\n", i + 2)
-            i = n if nl == -1 else nl
-            continue
-        # Block comment /* ... */
-        if ch == "/" and i + 1 < n and text[i + 1] == "*":
-            end = text.find("*/", i + 2)
-            if end == -1:
-                return f"Unclosed block comment starting at line {line}"
-            line += text.count("\n", i, end + 2)
-            i = end + 2
-            continue
-        if is_js and ch == "/":
-            end_rx = _regex_literal_end(text, i)
-            if end_rx != -1:
-                i = end_rx
-                continue
-        # Rust lifetimes ('a, 'static, '_) vs char literals ('x', '\n', '\x7f')
-        if is_rust and ch == "'":
-            if i + 2 < n and text[i + 1] == "\\":
-                # Escaped char literal like '\n' or '\u{...}'
-                end_q = text.find("'", i + 2)
-                nl = text.find("\n", i + 2)
-                if end_q != -1 and (nl == -1 or end_q < nl):
-                    i = end_q + 1
-                    continue
-            elif i + 2 < n and text[i + 2] == "'":
-                # Single-char literal like 'x'
-                i += 3
-                continue
+        string: tuple[int, re.Pattern[str]] | None = None  # a string with holes, to go on reading at `pos`
+        if kind == "directive":
+            d = _DIRECTIVE_RX.search(m.group())
+            word, const = d.groups() if d else ("", None)
+            if word == "if":
+                around.append((here, [], const in {"1", "true"}))
+                here = _Brackets(dead=here.dead or const in {"0", "false"})
+            elif around:
+                before, branches, always = around[-1]
+                branches.append(here)
+                if word == "el":
+                    here = _Brackets(dead=before.dead or always)
+                else:
+                    around.pop()
+                    here = before
+                    here.add(_join_branches(branches))
+        elif kind == "slash":
+            end = _regex_literal_end(text, start, last)
+            pos = end if end != -1 else pos
+        elif kind == "text":
+            string = (start, stops[group])
+        elif kind == "bracket":
+            ch = m.group()
+            if ch in _CLOSERS:
+                string = here.close(ch, start)
             else:
-                # Lifetime identifier like 'a or 'static -> consume identifier only
-                i += 1
-                while i < n and (text[i].isalnum() or text[i] == "_"):
-                    i += 1
-                continue
-        # Quoted strings (' " `)
-        if ch in ('"', "'", "`"):
-            quote = ch
-            start_line = line
-            i += 1
-            closed = False
-            while i < n:
-                c = text[i]
-                if c == "\\":
-                    i += 2
-                    continue
-                if c == "\n":
-                    if quote in ('"', "'"):
-                        # Unescaped newline inside single/double string
-                        break
-                    line += 1
-                if c == quote:
-                    closed = True
-                    i += 1
-                    break
-                i += 1
-            if not closed and quote == "`":
-                return f"Unclosed template literal starting at line {start_line}"
-            continue
-        if ch in openers:
-            stack.append((ch, line))
-        elif ch in pairs:
-            if not stack:
-                return f"Unexpected closing '{ch}' at line {line}"
-            top, top_line = stack.pop()
-            if top != pairs[ch]:
-                return f"Mismatched '{ch}' at line {line} (expected closing for '{top}' from line {top_line})"
-        i += 1
-    if stack:
-        top, top_line = stack[-1]
-        return f"Unclosed '{top}' opened at line {top_line}"
-    _ = allow_angle
+                here.opened.append((ch, start, None))
+        if string is not None:
+            stop = next((s for s in string[1].finditer(text, pos) if s.lastgroup != "esc"), None)
+            if stop is None:
+                what = "template literal" if text[string[0]] == "`" else "string"
+                return f"Unclosed {what} starting at line {_line_of(text, string[0])}"
+            pos = stop.end()
+            if stop.lastgroup == "hole":
+                here.opened.append((stop.group(), stop.start(), string))
+        if here.closed and not around:
+            ch, at = here.closed[0]
+            return f"Unexpected closing '{ch}' at line {_line_of(text, at)}"
+        last = pos - 1
+    while around:  # an #if without its #endif: the file ends inside a branch
+        before, branches, _ = around.pop()
+        before.add(_join_branches([*branches, here]))
+        here = before
+    if here.closed:
+        ch, at = here.closed[0]
+        return f"Unexpected closing '{ch}' at line {_line_of(text, at)}"
+    if here.opened:
+        token, at, _ = here.opened[-1]
+        return f"Unclosed '{token}' opened at line {_line_of(text, at)}"
     return None
+
+
+def _check_sql_delimiters(text: str) -> str | None:
+    """The dialects disagree on `\\'`: an escaped quote in MySQL, a backslash and the end of the string in standard
+    SQL. A file that uses backslashes or `#` comments passes when either reading balances."""
+    parts = []  # without the data rows of pg_dump: COPY ... FROM stdin; up to a `\.` line
+    pos = 0
+    for m in re.finditer(r"(?i)\bFROM\s+stdin\b[^\n]*\n", text):
+        end = text.find("\n\\.", m.end() - 1)
+        if end == -1:
+            break
+        if m.start() >= pos:
+            parts += [text[pos : m.end()], "\n" * text.count("\n", m.end(), end)]
+            pos = max(end, m.end())
+    text = "".join(parts) + text[pos:]
+    problem = _check_balanced_delimiters(text, "sql")
+    if problem and ("\\" in text or "#" in text) and _check_balanced_delimiters(text, "mysql") is None:
+        return None
+    return problem
 
 
 # `<` starts a JSX element after one of these characters, after `=>`, or after one of the keywords below.
@@ -495,14 +699,25 @@ def _blank_jsx(text: str) -> str:
     return _blank_jsx_checked(text)[0]
 
 
-def _blank_jsx_raw(text: str) -> str:
+def _jsx_to_js(text: str) -> tuple[str, bool]:
+    """Turn every JSX element into an array of its `{...}` expressions, `<p a={x}>Hi {y}</p>` into `[ x, y, ]`, so
+    that node can check the whole file. Length and lines stay the same. (text, False) as in `_blank_jsx_checked`."""
+    try:
+        return _blank_jsx_raw(text, as_arrays=True), True
+    except RecursionError:
+        return text, False
+
+
+def _blank_jsx_raw(text: str, *, as_arrays: bool = False) -> str:
     """Blank JSX text, tag markup and attribute strings in .jsx/.tsx source (newlines kept), so `(`, `'` or `/` in
     text like `<p>Don't (incl. tax)</p>` or `<img src={u} />` does not count as code. Expression containers `{...}`
     stay, so their braces and parentheses are still checked. A `<` that does not parse as a complete element with
     its closing tag (a comparison, a TS generic such as `<T,>` or `<T extends X>`, broken JSX) is left as it is, and
-    anything blanked while trying it is restored."""
+    anything blanked while trying it is restored. `as_arrays`: see `_jsx_to_js`."""
     n = len(text)
     ranges: list[tuple[int, int]] = []
+    marks: list[tuple[int, str]] = []  # characters to write for `as_arrays`
+    failed: set[int] = set()  # a `<` that is no complete element is not tried again
 
     def skip_ws(j: int) -> int:
         while j < n and text[j].isspace():
@@ -545,12 +760,15 @@ def _blank_jsx_raw(text: str) -> str:
                         k += 1
                     elif text[k] == "\n" and ch != "`":
                         break
+                    elif ch == "`" and text.startswith("${", k):  # code, which may hold strings of its own
+                        close = scan_js(k + 2, True)
+                        k = n if close < 0 else close
                     k += 1
                 last = min(k, n - 1)
                 i = k + 1
                 continue
             if ch == "/":
-                end_rx = _regex_literal_end(text, i)
+                end_rx = _regex_literal_end(text, i, last)
                 if end_rx != -1:
                     last = end_rx - 1
                     i = end_rx
@@ -572,18 +790,32 @@ def _blank_jsx_raw(text: str) -> str:
             i += 1
         return -1 if in_container else n
 
-    def scan_element(start: int) -> int:
+    def scan_element(start: int, nested: bool = False) -> int:
         """Parse the element at text[start] == '<'; return the index after it, or -1 (ranges rolled back)."""
-        mark = len(ranges)
+        if start in failed:
+            return -1
+        mark, mark2 = len(ranges), len(marks)
         end = parse_element(start)
         if end < 0:
             del ranges[mark:]
+            del marks[mark2:]
+            failed.add(start)
+        else:
+            marks.extend([(start, "["), (end - 2, "]"), (end - 1, ",")] if nested else [(start, "["), (end - 1, "]")])
         return end
+
+    def scan_container(start: int) -> int:
+        """Scan the `{...}` at text[start] == '{'; return the index of its closing brace, or -1."""
+        close = scan_js(start + 1, True)
+        if close >= 0:
+            marks.extend([(start, " "), (close, ",")])
+        return close
 
     def parse_element(start: int) -> int:
         j = start + 1
         if j < n and text[j] == ">":  # fragment <>...</>
             name, j = "", j + 1
+            ranges.append((start, j))
         else:
             m = _JSX_NAME_RX.match(text, j)
             if not m:
@@ -601,9 +833,15 @@ def _blank_jsx_raw(text: str) -> str:
                 if c == "/" and text.startswith("/>", j):
                     ranges.append((seg, j + 2))
                     return j + 2
+                if text.startswith(("/*", "//"), j):  # a comment between attributes
+                    k = text.find("*/" if text[j + 1] == "*" else "\n", j + 2)
+                    if k < 0:
+                        return -1
+                    j = k + 2 if text[j + 1] == "*" else k
+                    continue
                 if c == "{":  # {...spread}
                     ranges.append((seg, j))
-                    close = scan_js(j + 1, True)
+                    close = scan_container(j)
                     if close < 0:
                         return -1
                     seg = j = close + 1
@@ -621,10 +859,16 @@ def _blank_jsx_raw(text: str) -> str:
                         j = k + 1
                     elif j < n and text[j] == "{":
                         ranges.append((seg, j))
-                        close = scan_js(j + 1, True)
+                        close = scan_container(j)
                         if close < 0:
                             return -1
                         seg = j = close + 1
+                    elif j < n and text[j] == "<":  # icon=<Star />
+                        ranges.append((seg, j))
+                        end = scan_element(j, True)
+                        if end < 0:
+                            return -1
+                        seg = j = end
                     else:
                         return -1
             ranges.append((seg, j))
@@ -634,7 +878,7 @@ def _blank_jsx_raw(text: str) -> str:
             c = text[j]
             if c == "{":
                 ranges.append((seg, j))
-                close = scan_js(j + 1, True)
+                close = scan_container(j)
                 if close < 0:
                     return -1
                 seg = j = close + 1
@@ -647,7 +891,7 @@ def _blank_jsx_raw(text: str) -> str:
                     ranges.append((seg, k + 1))
                     return k + 1
                 ranges.append((seg, j))
-                end = scan_element(j)
+                end = scan_element(j, True)
                 if end < 0:
                     return -1
                 seg = j = end
@@ -663,6 +907,9 @@ def _blank_jsx_raw(text: str) -> str:
         for k in range(a, b):
             if chars[k] != "\n":
                 chars[k] = " "
+    if as_arrays:
+        for k, mark in marks:
+            chars[k] = mark
     return "".join(chars)
 
 
@@ -674,6 +921,7 @@ class _HTMLInspector(html.parser.HTMLParser):
         self.styles: list[dict[str, Any]] = []
         self._in_script: dict[str, Any] | None = None
         self._in_style: dict[str, Any] | None = None
+        self.unclosed: tuple[str, int] | None = None  # <script>/<style> (tag, line) still open; checked after close()
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
@@ -682,6 +930,8 @@ class _HTMLInspector(html.parser.HTMLParser):
         if "id" in attr_map and attr_map["id"].strip():
             dom_id = attr_map["id"].strip()
             self.ids.setdefault(dom_id, []).append(line)
+        if t in {"script", "style"}:
+            self.unclosed = (t, line)
         if t == "script":
             if "src" not in attr_map:
                 self._in_script = {
@@ -700,6 +950,8 @@ class _HTMLInspector(html.parser.HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
+        if self.unclosed is not None and t == self.unclosed[0]:
+            self.unclosed = None
         if t == "script" and self._in_script is not None:
             self._in_script["content"] = "".join(self._in_script.pop("chunks"))
             self.scripts.append(self._in_script)
@@ -717,6 +969,14 @@ _VM_SCRIPT_CHECK = (
     "catch(e){console.error(String(e&&e.stack||e).split('\\n').filter(Boolean).slice(0,4).join('\\n'));"
     "process.exit(1);}"
 )
+
+
+_JS_MODULE_RX = re.compile(r"^[ \t]*(?:import\b(?![ \t]*[(.])|export\b)", re.M)
+
+
+def _jsx_too_deep(pstr: str) -> dict[str, Any]:
+    return {"file": pstr, "category": "env", "gate": "jsx_nesting_too_deep",
+            "message": "JSX nests too deep for the delimiter check; it was not checked."}
 
 
 def _check_node_script(
@@ -758,6 +1018,108 @@ def _check_node_script(
     return []
 
 
+# Placeholders of a template language in an inline script: {{ value }} and {% tag %} of Jinja, Django, Liquid and Twig,
+# {{ if }} ... {{ end }} of Go, {{#if}} ... {{/if}} of Handlebars. `{{a: 1}}` and `{{ f(); }}` are JavaScript.
+_TEMPLATE_RX = re.compile(
+    r"""\{\{\{[^;]{0,4000}?\}\}\}|\{\{(?!\s*[\w$"'-]+\s*:(?!=))[^;]{0,4000}?\}\}|\{%[\s\S]{0,4000}?%\}|\{\#[\s\S]{0,4000}?\#\}"""
+)
+_TEMPLATE_WORD_RX = re.compile(r"\{(?:%|\{+)[-+~]?\s*([#/^!>&]?)\s*([\w.]*)")
+_TEMPLATE_ELSE = frozenset({"else", "elif", "elseif", "elsif", "empty", "when", "plural"})
+_TEMPLATE_BARE_END = frozenset({"if", "range", "with", "block", "define", "for", "while", "try"})  # closed by `end`
+
+
+def _template_variants(code: str, value: str) -> list[list[str]]:
+    """Ways to read a templated script as plain code; the script is fine when every text of one way is.
+
+    `{{ x }}` becomes `value` (a digit after a digit), tags go away. The ways: all branches of all `{% if %} ...
+    {% else %} ...` blocks in a row; or one text per branch, with, or else without, the commas that stand alone in a
+    block (`{% if not loop.last %},{% endif %}`). Line numbers stay the same. Empty when there is no placeholder."""
+    tokens = list(_TEMPLATE_RX.finditer(code))
+    if not tokens:
+        return []
+    words = [m.groups() if (m := _TEMPLATE_WORD_RX.match(t.group())) else ("", "") for t in tokens]
+    ended = {w[3:] for t, (_, w) in zip(tokens, words) if t.group()[1] == "%" and w.startswith("end")}
+    bare_end = any(w == "end" for _, w in words)
+    # A block is (name, branches); a branch is a list of texts and blocks.
+    stack: list[tuple[str, list[list[Any]]]] = [("", [[]])]
+    pos = 0
+
+    def close(name: str) -> None:
+        at = next((i for i in range(len(stack) - 1, 0, -1) if name in ("", stack[i][0])), 0)
+        while at and len(stack) > at:
+            block = stack.pop()
+            stack[-1][1][-1].append(block)
+
+    for t, (sign, word) in zip(tokens, words):
+        tag = t.group()
+        stack[-1][1][-1].append(code[pos : t.start()])
+        pos = t.end()
+        lines = "\n" * tag.count("\n")
+        is_tag = tag[1] == "%"
+        text = lines
+        if tag[1] == "#" or sign == "!" or (sign == "/" and tag.rstrip("}").rstrip("-~ ").endswith("*/")):
+            pass  # a comment
+        elif word in _TEMPLATE_ELSE and not sign or (sign == "^" and not word):
+            if len(stack) > 1:
+                stack[-1][1].append([])
+        elif sign == "/" or word == "end" or (is_tag and word.startswith("end")):
+            close(word[3:] if word.startswith("end") else word)
+        elif sign in ("#", "^") or (is_tag and word in ended) or (bare_end and word in _TEMPLATE_BARE_END):
+            stack.append((word, [[]]))
+        elif is_tag or ":=" in tag:  # {% include "x" %} is a value only where one is missing
+            if is_tag and code[: t.start()].rstrip()[-1:] in tuple("=(,:[?+"):
+                text = value + lines
+        else:
+            text = ("1" if code[t.start() - 1 : t.start()].isdigit() else value) + lines
+        stack[-1][1][-1].append(text)
+    stack[-1][1][-1].append(code[pos:])
+    while len(stack) > 1:
+        block = stack.pop()
+        stack[-1][1][-1].append(block)
+
+    most = 1
+
+    def render(branch: list[Any], pick: int | None, commas: bool) -> str:
+        nonlocal most
+        out = []
+        for part in branch:
+            if isinstance(part, str):
+                out.append(part)
+                continue
+            name, branches = part
+            most = max(most, len(branches))
+            texts = [render(b, pick, commas) for b in branches]
+            if len(texts) == 1 and texts[0].strip() == "," and not commas:
+                texts = [texts[0].replace(",", "")]
+            wanted = None if pick is None else min(pick, len(texts) - 1)
+            for i, text in enumerate(texts):
+                out.append(text if name != "comment" and wanted in (None, i) else "\n" * text.count("\n"))
+        return "".join(out)
+
+    root = stack[0][1][0]
+    ways = [[render(root, None, True)]]
+    ways += [list(dict.fromkeys(render(root, i, commas) for i in range(most))) for commas in (True, False)]
+    return ways
+
+
+def _check_templated(code: str, value: str, check: Callable[[str], list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    """`check(code)`; when that fails and the code holds template placeholders, the check of what they stand for."""
+    errors = check(code)
+    if not errors:
+        return []
+    done: dict[str, list[dict[str, Any]]] = {}
+    for way in _template_variants(code, value):
+        for text in way:
+            if text not in done:
+                done[text] = check(text)
+            if done[text]:
+                errors = done[text]
+                break
+        else:
+            return []
+    return errors
+
+
 def _shannon_entropy(s: str) -> float:
     if not s:
         return 0.0
@@ -773,6 +1135,68 @@ ENTROPY_ASSIGN_RX = re.compile(
     r"\b[A-Za-z0-9_]*(?:SECRET|TOKEN|API_?KEY|PASSWORD|PASSWD|PRIVATE_?KEY)[A-Za-z0-9_]*\s*[:=]\s*['\"]([A-Za-z0-9+/=_\-]{20,})['\"]",
     re.I,
 )
+
+
+# The same names in the other ways to write an assignment: a quoted key ("api_key": "...", CONF["api_key"] = "..."), a
+# type before the value (apiKey: string = "..."), `:=` and `=>`, and values without quotes (.env, YAML, INI, shell).
+_SECRET_WORD = r"(?:SECRET|TOKEN|API[_-]?KEY|PASSWORD|PASSWD|PRIVATE[_-]?KEY)"
+_SECRET_WORD_RX = re.compile(_SECRET_WORD, re.I)
+_SECRET_NAME = rf"[A-Za-z0-9_-]*{_SECRET_WORD}[A-Za-z0-9_-]*"
+_SECRET_VALUE = r"[A-Za-z0-9+/=_\-]{20,}"
+SECRET_QUOTED_RX = re.compile(
+    rf"""(?<![A-Za-z0-9_-])({_SECRET_NAME})(?:['"]?\]?\s*(?::=|=>|[:=])"""
+    r"""|[?!]?\s*:\s*&?(?:'\w+\s)?[A-Za-z_][\w.]*(?:\[[^\]]{0,40}\]|<[^>]{0,40}>)?(?:\s*\|\s*[\w.]+){0,3}\??\s*=)"""
+    rf"""\s*[rbu]?['"`]({_SECRET_VALUE})['"`]""", re.I)
+SECRET_BARE_RX = re.compile(
+    rf"^\s*(?:-\s+)?(?:(?:export|set|ENV|ARG)\s+)?(?:[\w-]+\.)*({_SECRET_NAME})\s*[:=]\s*({_SECRET_VALUE})\s*(?:\s[#;].*)?$", re.I)
+BARE_VALUE_SUFFIXES = frozenset({".env", ".envrc", ".yml", ".yaml", ".ini", ".cfg", ".conf", ".properties", ".sh", ".bash"})
+_LOCKFILE_RX = re.compile(r"(?:\.lock|\.lockb|[-.]lock\.\w+|^go\.sum|^npm-shrinkwrap\.json)$")
+_EXAMPLE_FILE_RX = re.compile(
+    r"^(?:example|sample)s?[._-]|[._-](?:example|sample)s?(?:[._-]|$)|\.(?:template|tmpl|dist)(?:\.\w+)?$")
+# Names that say where or what a secret is, or a key that is public by design.
+_NOT_A_SECRET_NAME_RX = re.compile(
+    r"(?i:public|publishable)|(?i:name|file|path|dir|url|uri|ref|type|endpoint|hash|checksum|digest)$|(?:Id|ID|_id|-id)$")
+_NOT_A_SECRET_RX = re.compile(
+    r"example|placeholder|dummy|change[_-]?me|your[_-]|replace|insert|sample|x{4}|12345678|abcdefgh|^sha\d+[-=]|^pk_"
+    r"|^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$", re.I)
+_WORDS_RX = re.compile(r"[A-Z]?[a-z]{2,}|[A-Z]{3,}|(?<![A-Za-z0-9])\d{1,4}(?![A-Za-z0-9])|[-_/+=]")
+
+
+def _takes_bare_values(path: pathlib.Path) -> bool:
+    name = path.name.lower()
+    return path.suffix.lower() in BARE_VALUE_SUFFIXES or name in {".env", ".envrc"} or name.startswith(".env.") or _is_dockerfile(path)
+
+
+def _secret_entropy(value: str) -> float | None:
+    """Bits per character of a value that is random enough for a credential, else None."""
+    ent = _shannon_entropy(value)
+    # Hex strings carry at most log2(16) = 4 bits/char, so they get a hex-relative threshold.
+    return ent if ent >= (3.0 if HEX_RX.fullmatch(value) else 4.0) else None
+
+
+def _find_entropy_secret(line: str, *, other_forms: bool, bare: bool) -> float | None:
+    """The entropy of a credential literal assigned on this line, or None. `other_forms` adds the notations of
+    SECRET_QUOTED_RX and, with `bare`, SECRET_BARE_RX. Those cover data files, so they leave out more of what only
+    looks like a secret: paths and names made of words, ids, digests, placeholders."""
+    if not _SECRET_WORD_RX.search(line):
+        return None
+    em = ENTROPY_ASSIGN_RX.search(line)
+    if em and not any(ph in em.group(1).lower() for ph in ("example", "placeholder", "dummy", "changeme", "your_")):
+        ent = _secret_entropy(em.group(1))
+        if ent is not None:
+            return ent
+    if not other_forms:
+        return None
+    for m in [*SECRET_QUOTED_RX.finditer(line), *(SECRET_BARE_RX.finditer(line) if bare else ())]:
+        name, value = m.groups()
+        if _NOT_A_SECRET_NAME_RX.search(name) or _NOT_A_SECRET_RX.search(value):
+            continue
+        if not HEX_RX.fullmatch(value) and len(_WORDS_RX.sub("", value)) < 0.15 * len(value):
+            continue
+        ent = _secret_entropy(value)
+        if ent is not None:
+            return ent
+    return None
 
 
 def _scan_python_ast_sinks(pstr: str, tree: ast.AST, lines: list[str], strict: bool) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -833,6 +1257,25 @@ def _scan_python_ast_sinks(pstr: str, tree: ast.AST, lines: list[str], strict: b
     return errs, warns
 
 
+def _find_tsc(project: pathlib.Path) -> list[str] | None:
+    """The TypeScript compiler of the project (its own or a parent folder's `node_modules`), else one installed next to
+    the current directory or on PATH. `npx` is not asked: without a local copy it goes to the network."""
+    node = _safe_which("node")
+    here = pathlib.Path.cwd()
+    for folder in dict.fromkeys([project, *project.parents, here, *here.parents]):
+        modules = folder / "node_modules"
+        script = modules / "typescript" / "bin" / "tsc"
+        if node and script.is_file():
+            return [node, str(script)]
+        for name in ("tsc.exe", "tsc.cmd") if os.name == "nt" else ("tsc",):
+            launcher = modules / ".bin" / name
+            # cmd.exe would run what follows an `&` in the path of a .cmd file.
+            if launcher.is_file() and not (name.endswith(".cmd") and re.search(r"[&|<>^%]", str(launcher))):
+                return [str(launcher)]
+    tsc = _safe_which("tsc")
+    return [os.path.abspath(tsc)] if tsc else None
+
+
 def _run_project_checks(targets: list[pathlib.Path], timeout: int, skipped_tools: set[str]) -> list[dict[str, Any]]:
     """Auto-detect project manifests (tsconfig, Cargo.toml, go.mod, *.csproj) and run native build/type checks."""
     errors: list[dict[str, Any]] = []
@@ -845,15 +1288,16 @@ def _run_project_checks(targets: list[pathlib.Path], timeout: int, skipped_tools
 
         # TypeScript
         if (d / "tsconfig.json").exists():
-            tsc = _safe_which("tsc")
-            npx = _safe_which("npx")
-            cmd = [tsc, "--noEmit", "-p", str(d / "tsconfig.json")] if tsc else ([npx, "--no-install", "tsc", "--noEmit", "-p", str(d / "tsconfig.json")] if npx else None)
+            cmd = _find_tsc(d)
             if cmd:
-                rc, out, err = _run_tool(cmd, timeout)
+                # Run in the project folder: its path then never passes through cmd.exe as an argument.
+                rc, out, err = _run_tool([*cmd, "--noEmit", "-p", "tsconfig.json"], timeout, cwd=str(d))
                 if rc == 124:
                     errors.append({"file": str(d / "tsconfig.json"), "category": "timeout", "gate": "project_tsc", "message": err})
-                elif rc != 0:
+                elif rc != 0 and re.search(r"\bTS\d+\b", out + err):
                     errors.append({"file": str(d / "tsconfig.json"), "category": "syntax", "gate": "project_tsc", "message": (out or err)[:400]})
+                elif rc != 0:  # no diagnostic: the compiler itself did not run
+                    errors.append({"file": str(d / "tsconfig.json"), "category": "env", "gate": "project_tsc", "message": f"tsc did not run (exit {rc}): {(err or out)[:400]}"})
             else:
                 skipped_tools.add("tsc")
 
@@ -871,12 +1315,11 @@ def _run_project_checks(targets: list[pathlib.Path], timeout: int, skipped_tools
         if (d / "go.mod").exists():
             go_bin = _safe_which("go")
             if go_bin:
-                try:
-                    proc = subprocess.run([go_bin, "vet", "./..."], cwd=str(d), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, env=_clean_env())
-                    if proc.returncode != 0:
-                        errors.append({"file": str(d / "go.mod"), "category": "syntax", "gate": "project_go_vet", "message": (proc.stderr or proc.stdout).strip()[:400]})
-                except subprocess.TimeoutExpired:
+                rc, out, err = _run_tool([go_bin, "vet", "./..."], timeout, cwd=str(d))
+                if rc == 124:
                     errors.append({"file": str(d / "go.mod"), "category": "timeout", "gate": "project_go_vet", "message": f"go vet timed out after {timeout}s"})
+                elif rc != 0:
+                    errors.append({"file": str(d / "go.mod"), "category": "syntax", "gate": "project_go_vet", "message": (err or out)[:400]})
             else:
                 skipped_tools.add("go")
 
@@ -919,6 +1362,9 @@ def _scan_security_and_hygiene(
         )
 
     # 2. High-confidence secret literals & high-entropy secret assignments
+    file_name = path.name.lower()
+    other_forms = not (_LOCKFILE_RX.search(file_name) or _EXAMPLE_FILE_RX.search(file_name))
+    bare = _takes_bare_values(path)
     for line_no, line in enumerate(lines, 1):
         if "gate:ignore" in line:
             continue
@@ -932,23 +1378,17 @@ def _scan_security_and_hygiene(
                         "message": f"Line {line_no}: high-confidence secret pattern '{rule_name}' detected",
                     }
                 )
-        em = ENTROPY_ASSIGN_RX.search(line)
-        if em:
-            val = em.group(1)
-            if not any(ph in val.lower() for ph in ("example", "placeholder", "dummy", "changeme", "your_")):
-                ent = _shannon_entropy(val)
-                # Hex strings carry at most log2(16) = 4 bits/char, so they get a hex-relative threshold.
-                threshold = 3.0 if HEX_RX.fullmatch(val) else 4.0
-                if ent >= threshold:
-                    bucket = errors if strict_security else warnings
-                    bucket.append(
-                        {
-                            "file": pstr,
-                            "category": "security",
-                            "gate": "high_entropy_secret",
-                            "message": f"Line {line_no}: suspicious high-entropy credential literal (H={ent:.2f} bits/char)",
-                        }
-                    )
+        ent = _find_entropy_secret(line, other_forms=other_forms, bare=bare)
+        if ent is not None:
+            bucket = errors if strict_security else warnings
+            bucket.append(
+                {
+                    "file": pstr,
+                    "category": "security",
+                    "gate": "high_entropy_secret",
+                    "message": f"Line {line_no}: suspicious high-entropy credential literal (H={ent:.2f} bits/char)",
+                }
+            )
 
     # 3. Git merge conflict markers (complete blocks only)
     for line_no in _conflict_blocks(lines):
@@ -990,8 +1430,90 @@ def _scan_security_and_hygiene(
     return errors, warnings
 
 
+def _yaml_loader() -> Any:
+    """yaml.SafeLoader for a syntax check. Tags it does not know (`!Ref`, `!!python/name:...`) give the plain value
+    under them; no object is ever built from a tag. A tab that only separates (`key:<tab>value`, before a comment, on
+    a blank line) is allowed, as YAML does; PyYAML's own scanner refuses it. A tab that indents stays an error."""
+
+    class Loader(yaml.SafeLoader):
+        def tab_indents(self) -> bool:
+            """Is the tab at the current position in the indentation of its line, with something after it?"""
+            blanks = re.compile(r"[ \t]*")
+            after = blanks.match(self.buffer, self.pointer).end()
+            before = blanks.match(self.buffer, self.pointer - self.column).end()
+            return before > self.pointer and self.buffer[after] not in "#\0\r\n"
+
+        def skip_blanks(self) -> None:
+            while self.peek() in (" ", "\t"):
+                self.forward()
+
+        def scan_to_next_token(self) -> None:
+            super().scan_to_next_token()
+            while self.peek() == "\t" and not self.tab_indents():
+                self.skip_blanks()
+                super().scan_to_next_token()
+
+        def scan_plain_spaces(self, indent: int, start_mark: Any) -> Any:
+            found = super().scan_plain_spaces(indent, start_mark)
+            while found is not None and self.peek() == "\t" and (self.column >= indent or not self.tab_indents()):
+                self.skip_blanks()
+                more = super().scan_plain_spaces(indent, start_mark)
+                found = more if more is None else [*found, *(more or [" "])]
+            return found
+
+    def plain_value(loader: Any, node: Any) -> Any:
+        if isinstance(node, yaml.MappingNode):
+            return loader.construct_mapping(node, deep=True)
+        if isinstance(node, yaml.SequenceNode):
+            return loader.construct_sequence(node, deep=True)
+        return loader.construct_scalar(node)
+
+    Loader.add_constructor(None, plain_value)
+    return Loader
+
+
+# Without PyYAML: the header of a block scalar at the end of a line (`run: |`, `- >2-`), and the quoted strings and
+# comments of a line; a string with no closing quote goes on in the next line.
+_YAML_BLOCK_RX = re.compile(r"(?:^\s*|(?:[:?-]|[!&]\S*)\s+)[|>][+-]?([1-9]?)[+-]?\s*$")
+_YAML_QUOTED_RX = re.compile(r"""(?:^|(?<=[\s\[{,:]))(?:"(?:\\.|[^"\\])*(?P<d>"|\\?$)|'(?:''|[^'])*(?P<s>'|$)|\#.*)""")
+
+
+def _yaml_tab_indent(text: str) -> int | None:
+    """The first line indented with a tab. Tabs in text (block scalars, strings over several lines), after a value and
+    on blank or comment lines do not indent."""
+    block = None  # (indent of the header line, indent of the text) inside a block scalar
+    quote = ""  # inside a string that goes on over several lines
+    for lno, ln in enumerate(text.splitlines(), 1):
+        if not ln.strip():
+            continue
+        indent = len(ln) - len(ln.lstrip(" "))
+        if block is not None:
+            header, body = block
+            if indent > header and indent >= body:
+                block = (header, body or indent)
+                continue
+            block = None
+        rest = ln
+        if quote:
+            end = re.search(r'^(?:\\.|[^"\\])*"' if quote == '"' else r"^(?:''|[^'])*'(?!')", ln)
+            if end is None:
+                continue
+            rest, quote = ln[end.end():], ""
+        elif "\t" in ln[: len(ln) - len(ln.lstrip())] and not ln.lstrip().startswith("#"):
+            return lno
+        for m in _YAML_QUOTED_RX.finditer(rest):
+            quote = '"' if m.group("d") in ("", "\\") else "'" if m.group("s") == "" else ""
+        header_end = None if quote else _YAML_BLOCK_RX.search(_YAML_QUOTED_RX.sub("", rest))
+        if header_end:
+            header = -1 if ln.startswith("---") else indent
+            block = (header, header + int(header_end.group(1)) if header_end.group(1) else 0)
+    return None
+
+
 def _is_dockerfile(path: pathlib.Path) -> bool:
     name = path.name
+    if name.lower().endswith(".dockerignore"):  # Dockerfile.dockerignore: the ignore list of one Dockerfile
+        return False
     return name == "Dockerfile" or name.startswith("Dockerfile.") or path.suffix.lower() == ".dockerfile"
 
 
@@ -1145,10 +1667,30 @@ def _check_file(
             if rc == 124:
                 errors.append({"file": pstr, "category": "timeout", "gate": "node --check", "message": err})
             elif rc != 0:
-                errors.append({"file": pstr, "category": "syntax", "gate": "node --check", "message": err})
+                found = [{"file": pstr, "category": "syntax", "gate": "node --check", "message": err}]
+                # React Native, Next.js and Create React App keep JSX in .js files, which node does not read: check
+                # the file again with its JSX turned into plain JavaScript. A file that starts with `<` is markup.
+                if suffix == ".js" and not text.lstrip("\ufeff \t\r\n").startswith("<"):
+                    plain, ok = _jsx_to_js(text)
+                    if not ok:
+                        warnings.append(_jsx_too_deep(pstr))
+                        found = []
+                    elif plain != text:
+                        found = _check_node_script(
+                            plain.lstrip("\ufeff"),
+                            is_module=_JS_MODULE_RX.search(plain) is not None,
+                            label=pstr,
+                            timeout=timeout,
+                            node_bin=node_bin,
+                            skipped_tools=skipped_tools,
+                        )
+                errors.extend(found)
         else:
             skipped_tools.add("node")
-            bal = _check_balanced_delimiters(text, lang="js")
+            checked, ok = _blank_jsx_checked(text) if suffix == ".js" else (text, True)
+            bal = _check_balanced_delimiters(checked, "js") if ok else None
+            if not ok:
+                warnings.append(_jsx_too_deep(pstr))
             if bal:
                 errors.append({"file": pstr, "category": "syntax", "gate": "js_balance", "message": bal})
 
@@ -1161,6 +1703,16 @@ def _check_file(
         except Exception as exc:
             errors.append({"file": pstr, "category": "syntax", "gate": "html_parse", "message": str(exc)})
         else:
+            if inspector.unclosed is not None:  # a file cut off here: the browser drops the block and all after it
+                tag, tag_line = inspector.unclosed
+                errors.append(
+                    {
+                        "file": pstr,
+                        "category": "syntax",
+                        "gate": "html_unclosed_tag",
+                        "message": f"<{tag}> at line {tag_line} is never closed (truncated file?)",
+                    }
+                )
             for dom_id, lines in inspector.ids.items():
                 if len(lines) > 1:
                     errors.append(
@@ -1177,33 +1729,37 @@ def _check_file(
                 if not body:
                     continue
                 if stype in {"application/json", "importmap", "application/ld+json"}:
-                    try:
-                        json.loads(body)
-                    except json.JSONDecodeError as exc:
-                        errors.append(
-                            {
-                                "file": pstr,
-                                "category": "syntax",
-                                "gate": f"html_inline_json#{idx}",
-                                "message": f"<script type='{stype}'> at line {sc['line']}: {exc}",
-                            }
-                        )
+
+                    def check_json(code: str) -> list[dict[str, Any]]:
+                        try:
+                            json.loads(code)
+                        except json.JSONDecodeError as exc:
+                            return [
+                                {
+                                    "file": pstr,
+                                    "category": "syntax",
+                                    "gate": f"html_inline_json#{idx}",
+                                    "message": f"<script type='{stype}'> at line {sc['line']}: {exc}",
+                                }
+                            ]
+                        return []
+
+                    errors.extend(_check_templated(body, "1", check_json))
                 elif stype in {"", "text/javascript", "application/javascript", "module"}:
                     # Only type="module" is a module; a classic script with import/export is a browser SyntaxError.
                     is_mod = stype == "module"
                     label = f"{pstr}#inline-script-{idx}(line:{sc['line']})"
-                    errors.extend(
-                        _check_node_script(
-                            body,
-                            is_module=is_mod,
-                            label=label,
-                            timeout=timeout,
-                            node_bin=node_bin,
-                            skipped_tools=skipped_tools,
-                        )
+                    check_js = functools.partial(
+                        _check_node_script,
+                        is_module=is_mod,
+                        label=label,
+                        timeout=timeout,
+                        node_bin=node_bin,
+                        skipped_tools=skipped_tools,
                     )
+                    errors.extend(_check_templated(body, "_", check_js))
             for idx, st in enumerate(inspector.styles, 1):
-                bal = _check_balanced_delimiters(st["content"])
+                bal = _check_balanced_delimiters(st["content"], "css")
                 if bal:
                     errors.append(
                         {
@@ -1245,39 +1801,38 @@ def _check_file(
     elif suffix in {".yml", ".yaml"}:
         if yaml is not None:
             try:
-                list(yaml.safe_load_all(text))
+                SafeLoader = _yaml_loader()
+                list(yaml.load_all(text, Loader=SafeLoader))
             except Exception as exc:
                 errors.append({"file": pstr, "category": "syntax", "gate": "yaml_parse", "message": str(exc)})
         else:
             skipped_tools.add("PyYAML")
-            for lno, ln in enumerate(text.splitlines(), 1):
-                if "\t" in ln and not ln.lstrip().startswith("#"):
-                    errors.append(
-                        {
-                            "file": pstr,
-                            "category": "syntax",
-                            "gate": "yaml_tabs",
-                            "message": f"Line {lno}: tab character found in YAML indentation",
-                        }
-                    )
-                    break
+            tab_line = _yaml_tab_indent(text)
+            if tab_line is not None:
+                errors.append(
+                    {
+                        "file": pstr,
+                        "category": "syntax",
+                        "gate": "yaml_tabs",
+                        "message": f"Line {tab_line}: tab character found in YAML indentation",
+                    }
+                )
 
     # --- CSS ---
     elif suffix == ".css":
-        bal = _check_balanced_delimiters(text)
+        bal = _check_balanced_delimiters(text, "css")
         if bal:
             errors.append({"file": pstr, "category": "syntax", "gate": "css_balance", "message": bal})
 
     # --- TypeScript / JSX / Go / Rust / C / C++ / C# / Java / Kotlin ---
     elif suffix in {".ts", ".tsx", ".mts", ".cts", ".jsx", ".go", ".rs", ".c", ".h", ".cpp", ".hpp", ".cc", ".cs", ".java", ".kt"}:
-        lang = {".rs": "rust", ".cs": "cs", ".ts": "js", ".tsx": "js", ".mts": "js", ".cts": "js", ".jsx": "js"}.get(suffix, "")
+        lang = _SUFFIX_SYNTAX.get(suffix, "js")
         # JSX text and tag markup are not code: blank them (expression containers `{...}` stay) before the check.
         # JSX nested deeper than the recursion limit is not checked: a warning says so.
         checked, ok = _blank_jsx_checked(text) if suffix in {".jsx", ".tsx"} else (text, True)
-        bal = _check_balanced_delimiters(checked, lang=lang) if ok else None
+        bal = _check_balanced_delimiters(checked, lang) if ok else None
         if not ok:
-            warnings.append({"file": pstr, "category": "env", "gate": "jsx_nesting_too_deep",
-                             "message": "JSX nests too deep for the delimiter check; it was not checked."})
+            warnings.append(_jsx_too_deep(pstr))
         if bal:
             errors.append({"file": pstr, "category": "syntax", "gate": "delimiter_balance", "message": bal})
         if enable_external:
@@ -1300,15 +1855,13 @@ def _check_file(
 
     # --- SQL ---
     elif suffix == ".sql":
-        # Strip -- line comments before delimiter check
-        cleaned = re.sub(r"--[^\n]*", "", text)
-        bal = _check_balanced_delimiters(cleaned)
+        bal = _check_sql_delimiters(text)
         if bal:
             errors.append({"file": pstr, "category": "syntax", "gate": "sql_balance", "message": bal})
 
     # --- Shell scripts ---
     elif suffix in {".sh", ".bash"}:
-        sh_bin = _which_cached("bash") or _which_cached("sh")
+        sh_bin = _find_shell()
         if sh_bin:
             rc, _, err = run_on_file([sh_bin, "-n", tool_path])
             if rc == 124:
@@ -1410,8 +1963,15 @@ def _iter_files(
     return files, missing
 
 
+class _ArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> Any:
+        """Bad arguments end with exit code 4; argparse's own 2 means a structural error here."""
+        self.print_usage(sys.stderr)
+        self.exit(4, f"{self.prog}: error: {message}\n")
+
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
+    p = _ArgumentParser(
         description=(
             "Multi-stack deterministic static, syntax, inline-HTML, and security gate runner. "
             "Exit codes: 0=pass, 1=syntax, 2=structural, 3=security, 4=bad-args/missing/no-files, 5=timeout/env."

@@ -17,10 +17,13 @@ Exit codes:
   5  Wall-clock timeout or target unreachable
   6  Stall/hang detected (--stall-timeout expired with zero output activity or chatty spin-loop)
   N  Child process exit code (for `run`)
+Stopping `run` (Ctrl+C, SIGTERM, a closed terminal) stops the started process tree first; a signal other than Ctrl+C
+then ends it with 128 + its number.
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import json
 import os
@@ -35,6 +38,8 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterator, Sequence
+from typing import Any
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -273,6 +278,34 @@ def _safe_which(name: str) -> str | None:
     return None
 
 
+@contextlib.contextmanager
+def _catch_stop_signals() -> Iterator[list[int]]:
+    """Note Ctrl+C, SIGTERM, SIGHUP and (Windows) Ctrl+Break or a closed console in the yielded list instead of ending at
+    once: the started program sits in its own process group, so it gets none of them and has to be stopped first.
+    A signal that is ignored (nohup) or has a handler of its own stays as it is."""
+    caught: list[int] = []
+    previous: dict[int, Any] = {}
+    try:
+        for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"):
+            sig = getattr(signal, name, None)
+            if sig is not None and signal.getsignal(sig) in (signal.SIG_DFL, signal.default_int_handler):
+                try:
+                    previous[sig] = signal.signal(sig, lambda signum, _frame: caught.append(signum))
+                except ValueError:  # only the main thread can set handlers
+                    break
+        yield caught
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+def _end_as_signalled(signum: int) -> None:
+    """End the way the signal would have: KeyboardInterrupt for Ctrl+C, else exit status 128 + signal number."""
+    if signum == signal.SIGINT:
+        raise KeyboardInterrupt
+    raise SystemExit(128 + signum)
+
+
 def _kill_tree(pid: int) -> None:
     if os.name == "nt":
         # Full path: a bare name would be looked up in the current directory first.
@@ -282,6 +315,7 @@ def _kill_tree(pid: int) -> None:
             stdin=subprocess.DEVNULL,
             capture_output=True,
             check=False,
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,  # a second Ctrl+C must not end it half-way
         )
     else:
         try:
@@ -363,7 +397,8 @@ def cmd_metachar_args(cmd: list[str]) -> list[str]:
     return [a for a in cmd if CMD_METACHARS.intersection(a)]
 
 
-def cmd_run(args: argparse.Namespace) -> int:
+def cmd_run(args: argparse.Namespace, stopped: Sequence[int] = ()) -> int:
+    """Run args.cmd. stopped: signals caught so far (`_catch_stop_signals`); the first one ends the process tree."""
     cmd = list(args.cmd)
     if cmd and cmd[0] == "--":
         cmd = cmd[1:]
@@ -439,7 +474,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     def _drain(pipe, sink: list[bytes]) -> None:
         try:
             while True:
-                chunk = pipe.read(4096)
+                chunk = pipe.read1(4096)  # what is there now; read(4096) waits until 4096 bytes have come
                 if not chunk:
                     break
                 sink.append(chunk)
@@ -478,6 +513,14 @@ def cmd_run(args: argparse.Namespace) -> int:
 
         if rc is not None:
             break
+
+        if stopped:
+            _kill_tree(proc.pid)
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                print(f"[WARN] process {proc.pid} is still running", file=sys.stderr)
+            return 128 + stopped[0]
 
         if now - last_cpu_check >= cpu_sample_interval:
             cur_cpu = tree_cpu_seconds(proc.pid)
@@ -670,7 +713,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "wait-http":
         return cmd_wait_http(args)
     if args.command == "run":
-        return cmd_run(args)
+        with _catch_stop_signals() as stopped:
+            rc = cmd_run(args, stopped)
+        if stopped:
+            _end_as_signalled(stopped[0])
+        return rc
     return 4
 
 

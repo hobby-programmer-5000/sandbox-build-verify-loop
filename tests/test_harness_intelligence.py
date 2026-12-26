@@ -105,6 +105,16 @@ class TestSandboxHarnessIntelligence(unittest.TestCase):
         self.assertEqual(r_ci.returncode, 0, r_ci.stdout + r_ci.stderr)
         self.assertIn("CI_OPTIN_OK", json.loads(r_ci.stdout)["stdout"])
 
+    def test_short_lines_count_as_output_at_once(self) -> None:
+        # A short line every 0.5 s is progress, not a stall, although 4096 bytes never come together.
+        # 5 s leaves room for a slow interpreter start on a busy machine; the lines go on well past it.
+        r = _py(
+            str(HARNESS_PROBE), "run", "--timeout", "25", "--stall-timeout", "5", "--json", "--",
+            sys.executable, "-u", "-c", "import time\nfor i in range(15):\n    print('step', i, flush=True)\n    time.sleep(0.5)\n",
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("step 14", json.loads(r.stdout)["stdout"])
+
     def test_ps_time_parser_handles_bsd_macos_and_posix_formats(self) -> None:
         sys.path.insert(0, str(HARNESS_PROBE.parent))
         try:

@@ -56,6 +56,26 @@ class TestStaticGates(unittest.TestCase):
             self.assertEqual(data["errors"][0]["gate"], "python_compile")
             self.assertFalse((pathlib.Path(td) / "__pycache__").exists())
 
+    def test_html_cut_off_inside_script_or_style_fails(self) -> None:
+        cases = {
+            "<p>a</p>\n<script>\nconst a = 1;\nfunction draw( {\n": 1,
+            "<p>a</p>\n<script>\nconst a = 1;\n</scr": 1,
+            "<p>a</p>\n<script src='app.js'>\n<p>b</p>\n": 1,
+            "<p>a</p>\n<style>\nbody { color: red; }\n": 1,
+            "<style>b { color: red; }</style>\n<script src='a.js'></script>\n<script>const a = 1;</SCRIPT >\n": 0,
+            "<!-- <script> --><svg><style/><script/></svg><script>const s = '<style>';</script>\n": 0,
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as td:
+                page = pathlib.Path(td) / "page.html"
+                page.write_text("<!doctype html>\n" + text, encoding="utf-8")
+                res = _py(str(RUN_GATES), "--json", str(page))
+                self.assertEqual(res.returncode, expected, res.stdout + res.stderr)
+                errors = json.loads(res.stdout)["errors"]
+                self.assertEqual([e["gate"] for e in errors], ["html_unclosed_tag"] * expected)
+                if expected:
+                    self.assertIn("line 3", errors[0]["message"])
+
     def test_catches_html_inline_script_and_duplicate_id(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             html_file = pathlib.Path(td) / "app.html"
