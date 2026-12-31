@@ -979,6 +979,33 @@ def _jsx_too_deep(pstr: str) -> dict[str, Any]:
             "message": "JSX nests too deep for the delimiter check; it was not checked."}
 
 
+@functools.lru_cache(maxsize=4)
+def _node_skips_modules(node_bin: str) -> bool:
+    """True when `node --check` accepts any .js file with module syntax, as Node 22 does: it parses the file as
+    CommonJS only, stops at the first `import` or `export` and reports nothing. Node 24 checks it as a module."""
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = pathlib.Path(tmp)
+        (folder / "package.json").write_text("{}", encoding="utf-8")  # no "type" from a folder above
+        probe = folder / "probe.js"
+        probe.write_text("export {};\nfunction f( {\n", encoding="utf-8")
+        return _run_tool([node_bin, "--check", str(probe)], 30)[0] == 0
+
+
+def _check_js_goal(code: str, *, label: str, timeout: int, node_bin: str) -> tuple[int, str]:
+    """(exit code, stderr) of `node --check` for a .js file that is fine as CommonJS or else as a module."""
+    rc, err = 0, ""
+    with tempfile.TemporaryDirectory() as tmp:
+        for suffix in (".cjs", ".mjs"):
+            copy = os.path.join(tmp, "check" + suffix)
+            with open(copy, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(code)
+            rc, _, err = _run_tool([node_bin, "--check", copy], timeout)
+            err = err.replace(copy, label)
+            if rc in (0, 124):
+                break
+    return rc, err
+
+
 def _check_node_script(
     code: str,
     *,
@@ -1664,6 +1691,8 @@ def _check_file(
     elif suffix in {".js", ".mjs", ".cjs"}:
         if node_bin:
             rc, _, err = run_on_file([node_bin, "--check", tool_path])
+            if rc == 0 and suffix == ".js" and _node_skips_modules(node_bin):
+                rc, err = _check_js_goal(text.lstrip("\ufeff"), label=pstr, timeout=timeout, node_bin=node_bin)
             if rc == 124:
                 errors.append({"file": pstr, "category": "timeout", "gate": "node --check", "message": err})
             elif rc != 0:

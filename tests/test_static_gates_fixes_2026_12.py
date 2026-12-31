@@ -257,6 +257,41 @@ class TestJsxInJs(_Base):
             self.assert_refused("App.js", self.BROKEN[0], self.BROKEN[1].replace("Don't", "Do"), self.BROKEN[3])
 
 
+class TestModulesNode22Skips(_Base):
+    """Node 22 accepts any .js file with module syntax in `node --check`; the gate checks such a file itself."""
+
+    ESM_ERRORS = ("Cannot use import statement", "Unexpected token 'export'", "Cannot use 'import.meta'")
+
+    def setUp(self) -> None:
+        super().setUp()
+        real = self.rsg._run_tool
+
+        def like_node_22(cmd: list[str], *args: object, **kwargs: object) -> tuple[int, str, str]:
+            if cmd[1:2] != ["--check"] or not cmd[2].endswith(".js"):
+                return real(cmd, *args, **kwargs)
+            with tempfile.TemporaryDirectory() as tmp:
+                copy = shutil.copyfile(cmd[2], os.path.join(tmp, "a.cjs"))
+                rc, out, err = real([cmd[0], "--check", copy], *args, **kwargs)
+            return (0, "", "") if any(e in err for e in self.ESM_ERRORS) else (rc, out, err)
+
+        patcher = mock.patch.object(self.rsg, "_run_tool", like_node_22)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @unittest.skipUnless(HAS_NODE, "needs node on PATH")
+    def test_broken_module_is_refused(self) -> None:
+        self.assertTrue(self.rsg._node_skips_modules(shutil.which("node")))
+        self.assert_refused("App.js", *TestJsxInJs.BROKEN, "export default function f( {\n}\n",
+                            "import a from 'a';\nif (a {\n}\n")
+        error = self.errors("App.js", "export default function f( {\n}\n")[0]
+        self.assertIn(str(self.dir / "App.js"), error["message"])
+
+    @unittest.skipUnless(HAS_NODE, "needs node on PATH")
+    def test_valid_module_and_commonjs_pass(self) -> None:
+        self.assert_ok("App.js", JSX, "import a from 'a';\nexport default await a(import.meta.url);\n",
+                       "/*\nexport x\n*/\nwith (module) { exports = 010; }\nreturn;\n")
+
+
 class TestTemplates(_Base):
     PAGE = "<!doctype html>\n<title>x</title>\n<script{}>\n{}\n</script>\n"
 
