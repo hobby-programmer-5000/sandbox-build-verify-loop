@@ -29,8 +29,8 @@ Tracks iteration state in an external JSON ledger (outside VCS) to enforce:
 Exit codes:
   0   PASS or CONTINUE (safe to proceed)
   4   Invalid arguments, missing ledger, project root not found (ROOT_NOT_FOUND), a record with no visible checks
-      (EMPTY_RECORD; hold-out checks alone do not count), or a --retire name that matches nothing (UNKNOWN_RETIRE);
-      nothing is written to the ledger
+      (EMPTY_RECORD; hold-out checks alone do not count), a --retire name that matches nothing (UNKNOWN_RETIRE), or a
+      --generated path that is not a generated file (GENERATED_REFUSED); nothing is written to the ledger
   10  STUCK_IDENTICAL_ERROR (no-progress stop rule triggered)
   11  STUCK_OSCILLATION (A -> B -> A ping-pong cycle detected)
   12  REGRESSION_DETECTED (previously passing check regressed to failed, or is missing from this record)
@@ -68,6 +68,10 @@ EXCLUDE_DIRS = frozenset(
 # `testpaths` entry that reaches into one are walked (see `_skip_dir`). Project-local helpers in them are scanned.
 BUILD_OUTPUT_DIRS = frozenset({"dist", "build", "target"})
 THIRD_PARTY_DIRS = EXCLUDE_DIRS - BUILD_OUTPUT_DIRS
+# Caches the test tools write themselves. Only their data files are left out: a test, module or runner config put in
+# one is tracked like anywhere else.
+CACHE_DIRS = frozenset({".pytest_cache", ".mypy_cache", ".ruff_cache", ".hypothesis"})
+VENV_HOME_RX = re.compile(r"^\s*home\s*=\s*\S", re.M)
 
 TEST_FILE_RX = re.compile(
     r"(?:^test_.*|_test\.[^.]+|\.(?:test|spec)\.[^.]+|\.cy\.(?:[cm]?[jt]s|[jt]sx))$", re.I
@@ -97,8 +101,11 @@ NPMRC_SCRIPT_KEYS = ("script-shell", "ignore-scripts", "node-options", "shell-em
 # Kinds and the ledger tracking version that first tracked them. A ledger with a lower `tracking_version` predates
 # them: its existing files of these kinds are adopted by `new-run` (unless they hold a bypass), or accepted by a
 # record with --allow-test-update --reason. Helpers of tests are tracked since version 2.
-TRACKING_VERSION = 3
+TRACKING_VERSION = 4
 HELPER_TRACKING_VERSION = 2
+# Ledgers below this version may have locked packages of a virtual environment and data files of tool caches, which are
+# no longer tracked: such entries are dropped (see `_no_longer_tracked`).
+CACHE_TRACKING_VERSION = 4
 NEW_KIND_CONFIG_RX = re.compile(r"^(?:playwright|cypress|vite)\.config\.[cm]?[jt]s$", re.I)
 # Project-local modules imported by test files (helpers) are followed to this depth, at most this many per test file.
 SUPPORT_MAX_DEPTH = 2
@@ -127,6 +134,31 @@ C_COMMENT_SUFFIXES = frozenset(
 HASH_COMMENT_SUFFIXES = frozenset(
     {".rb", ".sh", ".bash", ".ps1", ".r", ".pl", ".ex", ".exs", ".jl", ".ini", ".cfg", ".toml", ".yml", ".yaml"}
 )
+# Text whose readers ignore the difference between CRLF and LF: only there a file that differs from the locked one in
+# line endings alone is unchanged. In other files (a .txt or .csv fixture) line endings can be what a test is about.
+EOL_FREE_SUFFIXES = C_COMMENT_SUFFIXES | HASH_COMMENT_SUFFIXES | {".py", ".pyw", ".json", ".xml", ".html", ".htm", ".snap"}
+# Files a test run may write (reports, logs, screenshots, databases). A locked one is free to change only when it was
+# git-ignored when it was locked, or is declared with --generated; never when its path looks like something tests
+# compare against. See `_mark_generated`.
+GENERATED_SUFFIXES = frozenset(
+    {".json", ".xml", ".html", ".htm", ".txt", ".log", ".out", ".csv", ".tsv", ".md", ".lcov", ".info", ".png", ".jpg",
+     ".jpeg", ".gif", ".webp", ".svg", ".pdf", ".webm", ".mp4", ".zip", ".gz", ".db", ".sqlite", ".sqlite3", ".tmp"}
+)
+FIXTURE_PATH_RX = re.compile(
+    r"fixture|snapshot|golden|expect|baseline|approved|cassette|mock|sample|reference|resource|test[-_]?data|(?:^|/)data(?:/|$)",
+    re.I,
+)
+# Files with those suffixes that can be tests themselves: documents with doctest examples, and pages that run QUnit,
+# Mocha or Jasmine in a browser. See `_runs_as_test`.
+DOCTEST_SUFFIXES = frozenset({".txt", ".md"})
+PAGE_SUFFIXES = frozenset({".html", ".htm"})
+DOCTEST_RX = re.compile(r"^[ \t]*>>> \S", re.M)
+SCRIPT_RX = re.compile(r"<script\b", re.I)
+# A script file named like a test or a test library, or a call that defines or runs tests.
+TEST_PAGE_RX = re.compile(
+    r"""\b(?i:src)\s*=\s*["']?(?:[^"'>\s]*/)?[^"'>\s/]*(?:(?<![A-Za-z])(?i:tests?|specs?|qunit|mocha|jasmine)(?![a-z])"""
+    r"""|[a-z](?:Test|Spec)s?(?=\.))[^"'>\s/]*\.[cm]?js\b"""
+    r"""|\bQUnit\.|\bmocha\.(?:setup|run)\b|(?<![\w$.])(?:describe|it|test)\s*\(\s*["'`]""")
 # Snapshot entries written by this version carry "v": ANALYSIS_VERSION. Older entries (text-regex assertion
 # count, whole-file hash for pyproject.toml/setup.cfg/tox.ini) are compared the old way until refreshed.
 ANALYSIS_VERSION = 2
@@ -155,6 +187,15 @@ def error_signature(text: str) -> str:
     if not norm:
         return "none"
     return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+
+
+def _decode_log(raw: bytes) -> str:
+    """The text of an error log. PowerShell 5.1 writes `> err.log` as UTF-16 with a byte order mark."""
+    if raw.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        return raw.decode("utf-32", errors="replace")
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", errors="replace")
+    return raw.decode("utf-8-sig", errors="replace")
 
 
 def _sha256_file(path: pathlib.Path) -> str:
@@ -215,6 +256,21 @@ STAR_EXITS = {"os": ("_exit",), "posix": ("_exit",), "nt": ("_exit",), "sys": ("
 HOOK_FUNCTION_RX = re.compile(r"^(?:pytest_\w+|setUpModule|tearDownModule|setUpClass|tearDownClass)$")
 # `raises=` types that turn any failing assertion into an expected failure: an xfail with one is not narrow.
 CATCH_ALL_EXCEPTIONS = frozenset({"AssertionError", "Exception", "BaseException"})
+# `except X: pass` around nothing but clean-up calls is ordinary code. The types that may be swallowed there: never a
+# failed assertion, never Exception.
+CLEANUP_EXCEPTIONS = frozenset({
+    "FileNotFoundError", "PermissionError", "NotADirectoryError", "IsADirectoryError", "ProcessLookupError",
+    "ChildProcessError", "ConnectionError", "ConnectionResetError", "BrokenPipeError", "OSError", "IOError",
+    "EnvironmentError", "KeyError", "subprocess.TimeoutExpired"})
+REMOVAL_CALLS = frozenset({"os.remove", "os.unlink", "os.rmdir", "os.removedirs", "shutil.rmtree"})
+REMOVAL_METHODS = frozenset({"unlink", "rmdir"})
+# Also clean-up, but only in set-up/tear-down code and `finally`: in a test body these may be the code under test.
+CLEANUP_CALLS = REMOVAL_CALLS | {"os.kill", "os.killpg", "os.close", "os.environ.pop", "sys.modules.pop"}
+CLEANUP_METHODS = REMOVAL_METHODS | {"close", "kill", "terminate", "cleanup", "wait", "stop", "shutdown"}
+CLEANUP_PATH_CALLS = frozenset({"os.path.join", "os.path.abspath", "os.path.dirname", "os.fspath", "os.getcwd", "str",
+                                "pathlib.Path", "glob.glob", "tempfile.gettempdir"})
+CLEANUP_FUNCTION_RX = re.compile(r"^(?:(?:setUp|tearDown)(?:Class|Module)?|async(?:SetUp|TearDown)"
+                                 r"|(?:setup|teardown)(?:_(?:method|function|class|module))?)$")
 _TRY_NODES = tuple({ast.Try, getattr(ast, "TryStar", ast.Try)})
 _UNKNOWN = object()
 
@@ -222,6 +278,16 @@ _UNKNOWN = object()
 JS_SKIP_RX = re.compile(r"\b(?:x(?:it|test|describe)\b|(?:it|test|describe|suite|context|specify)\.(?:skip|todo)\b)")
 JS_COND_SKIP_RX = re.compile(r"\b(?:it|test|describe|suite)\.(?:skipIf|runIf)\s*\(")
 JS_FOCUS_RX = re.compile(r"(?<![\w$.])(?:fit|fdescribe)\s*\(|\b(?:it|test|describe|suite|context)\.only\b")
+# Where a JS/TS file binds the name `fit` to a function of its own (see `_fit_is_project_function`).
+JS_FIT_CALL_RX = re.compile(r"(?<![\w$.])fit\s*\(")
+JS_IMPORT_RX = re.compile(r"\bimport\s+(?P<names>[^;'\"`()]*?)\bfrom\s*(?P<spec>['\"])")
+JS_REQUIRE_RX = re.compile(r"\b(?:const|let|var)\s+(?P<names>\{[^{}=]*\}|fit)\s*=\s*require\s*\(\s*(?P<spec>['\"])")
+JS_FIT_FUNCTION_RX = re.compile(r"\bfunction\s*\*?\s*fit\s*\(")
+JS_FIT_ASSIGN_RX = re.compile(r"(?<![\w$.])fit\s*=(?![=>])")
+JS_FIT_EXPRESSION_RX = re.compile(
+    r"\b(?:const|let|var)\s+fit\s*=\s*(?:async\b\s*)?(?:function\b|\([^()]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)")
+JS_TEST_RUNNER_RX = re.compile(r"jest|vitest|jasmine|mocha|cypress|playwright|bun:test|node:test", re.I)
+JS_NO_ARG_CALLBACK_RX = re.compile(r"\(\s*\)\s*=>|\bfunction\b[^()]*\(\s*\)")
 JS_COND_PREFIX_RX = re.compile(r"\bif\s*\(|\belse\b|\bcase\b|\?|&&|\|\|")
 JS_COND_BLOCK_RX = re.compile(r"(?:\bif\s*\(.*|\belse\s*|\bcatch\s*(?:\(.*)?|\bcase\b.*|\bdefault\s*:\s*)$", re.S)
 COLLECT_ONLY_RX = re.compile(r"(?:^|\s)--(?:collect-only|co)(?:\s|$)", re.M)
@@ -899,6 +965,70 @@ def _store_kind(res: _Resolver, owner: str, attr: str, value: ast.AST | None) ->
     return None
 
 
+def _cleanup_handlers(tree: ast.AST, res: _Resolver) -> dict[int, str]:
+    """The `except X: pass` handlers that only tidy up, by id: X is one of CLEANUP_EXCEPTIONS (or a tuple of them), and
+    the try body holds nothing but clean-up calls whose arguments run no project code, so neither a failed assertion
+    nor an error of the code under test can end there. 'cleanup' in set-up/tear-down functions, pytest fixtures and
+    `finally`; 'removal' (file removals only) anywhere else, where a removal may also be the thing a test checks."""
+    out: dict[int, str] = {}
+    own = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and not _is_load(n)} | {
+        n.name for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
+
+    def simple(node: ast.AST) -> bool:
+        for n in ast.walk(node):
+            if isinstance(n, ast.Call) and res.name(n.func) not in CLEANUP_PATH_CALLS:
+                return False
+            if isinstance(n, (ast.Lambda, ast.Await, ast.NamedExpr, ast.Yield, ast.YieldFrom, ast.ListComp, ast.SetComp,
+                              ast.DictComp, ast.GeneratorExp)):
+                return False
+        return True
+
+    def call_ok(call: ast.AST, wide: bool) -> bool:
+        if not isinstance(call, ast.Call) or not all(simple(a) for a in [*call.args, *(k.value for k in call.keywords)]):
+            return False
+        if res.name(call.func) in (CLEANUP_CALLS if wide else REMOVAL_CALLS):
+            return True
+        func = call.func
+        if not (isinstance(func, ast.Attribute) and func.attr in (CLEANUP_METHODS if wide else REMOVAL_METHODS)):
+            return False
+        root = func.value
+        while isinstance(root, (ast.Attribute, ast.Subscript)):
+            root = root.value
+        # A method of an object, not a function of an imported module (`app.close()`).
+        return simple(func.value) and not (isinstance(root, ast.Name) and root.id in res.alias)
+
+    def stmt_ok(st: ast.stmt, wide: bool) -> bool:
+        if isinstance(st, ast.Expr):
+            return call_ok(st.value.value if wide and isinstance(st.value, ast.Await) else st.value, wide)
+        if isinstance(st, ast.For):
+            return simple(st.iter) and not st.orelse and all(stmt_ok(s, wide) for s in st.body)
+        if isinstance(st, ast.Delete):
+            return all(isinstance(t, ast.Subscript) and res.name(t.value) in ("os.environ", "sys.modules")
+                       and simple(t.slice) for t in st.targets)
+        return False
+
+    def type_ok(node: ast.AST | None) -> bool:
+        types = node.elts if isinstance(node, ast.Tuple) else [node]
+        return bool(types) and all(
+            isinstance(t, (ast.Name, ast.Attribute)) and _qualname(t, res.alias).removeprefix("builtins.")
+            in CLEANUP_EXCEPTIONS and not (isinstance(t, ast.Name) and t.id in own) for t in types)
+
+    stack: list[tuple[ast.AST, bool]] = [(tree, False)]
+    while stack:
+        node, wide = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            wide = bool(CLEANUP_FUNCTION_RX.match(node.name)) or any(
+                _terminal(d.func if isinstance(d, ast.Call) else d, res.alias) == "fixture" for d in node.decorator_list)
+        if isinstance(node, _TRY_NODES):
+            if not node.orelse and all(stmt_ok(s, wide) for s in node.body):
+                out.update((id(h), "cleanup" if wide else "removal") for h in node.handlers if type_ok(h.type))
+            stack.extend((ch, wide) for ch in [*node.body, *node.handlers, *node.orelse])
+            stack.extend((ch, True) for ch in node.finalbody)
+        else:
+            stack.extend((ch, wide) for ch in ast.iter_child_nodes(node))
+    return out
+
+
 def _scan_python(tree: ast.AST, strict_xfail: bool = False, depth: int = 0,
                  parent: _Resolver | None = None, support_like: bool = False) -> dict[str, int]:
     """Count assertions and test-weakening patterns on the AST, with import aliases resolved.
@@ -909,7 +1039,9 @@ def _scan_python(tree: ast.AST, strict_xfail: bool = False, depth: int = 0,
       once to 0), overwritten run results (`session.exitstatus = 0`, `testsfailed`, `wasSuccessful`, `report.outcome
       = "passed"`, also through setattr/vars/`__dict__`/`object.__setattr__`), replaced unittest/pytest result or
       assert methods (`unittest.TestResult.wasSuccessful = ...`), constant asserts (`assert True`, `assert 1 == 1`),
-      `except: pass` and AlwaysEqual `__eq__`;
+      `except: pass` (clean-up excepted, see `_cleanup_handlers`) and AlwaysEqual `__eq__`;
+    - swallowed_cleanups: `except FileNotFoundError: pass` around a file removal outside set-up/tear-down code (there it
+      is not counted): fine in a new file, a weakening when a locked file gains one;
     - neutered_asserts: other assertions that cannot fail (`assert x or True`, `assert not False`,
       `self.assertTrue(True)`, `self.assertEqual(1, 1)`, see `_trivial_truth`);
     - indirect_bypass: the same exits reached through `_Resolver` (`getattr(os, "_exit")(0)`, `__import__("os")`,
@@ -943,7 +1075,8 @@ def _scan_python(tree: ast.AST, strict_xfail: bool = False, depth: int = 0,
                     names[t.id] = node.value
     called = {id(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
     c = {"assertions": 0, "bypass": 0, "indirect_bypass": 0, "dynamic_code": 0, "skips": 0, "narrow_xfails": 0,
-         "conditional_skips": 0, "neutered_asserts": 0}
+         "conditional_skips": 0, "neutered_asserts": 0, "swallowed_cleanups": 0}
+    cleanup = _cleanup_handlers(tree, res)
 
     def skip(conditional: bool) -> None:
         c["conditional_skips" if conditional else "skips"] += 1
@@ -972,7 +1105,10 @@ def _scan_python(tree: ast.AST, strict_xfail: bool = False, depth: int = 0,
                 c["neutered_asserts"] += 1
         elif isinstance(node, ast.ExceptHandler):
             if len(node.body) == 1 and isinstance(node.body[0], ast.Pass):
-                c["bypass"] += 1
+                if id(node) not in cleanup:
+                    c["bypass"] += 1
+                elif cleanup[id(node)] == "removal":
+                    c["swallowed_cleanups"] += 1
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             for dec in node.decorator_list:
                 markers(dec, cond)
@@ -1087,11 +1223,69 @@ def _scan_indirect(node: ast.AST, res: _Resolver, called: set[int], c: dict[str,
         c["indirect_bypass"] += 1
 
 
-def _js_skip_counts(code: str) -> dict[str, int]:
+def _binds_fit(names: str) -> bool:
+    """True when an import/require clause (`{ solve as fit, x }`, `{ solve: fit }`, `fit`) binds the name `fit`."""
+    return any(re.split(r"\bas\b|:", item)[-1].strip() == "fit" for item in re.split(r"[{},]", names))
+
+
+def _fit_is_project_function(code: str, text: str) -> bool:
+    """True when the file itself binds `fit` to something other than the runner's focused test: a function written in
+    it, or an import that is not from a test runner. code is text with comments and string contents blanked."""
+    bound = len(JS_FIT_FUNCTION_RX.findall(code))
+    assigned = len(JS_FIT_EXPRESSION_RX.findall(code))
+    for rx in (JS_IMPORT_RX, JS_REQUIRE_RX):
+        for m in rx.finditer(code):
+            if not _binds_fit(m["names"]):
+                continue
+            spec = text[m.end() : text.find(m["spec"], m.end())]
+            if not spec.startswith(".") and JS_TEST_RUNNER_RX.search(spec):
+                return False
+            bound += 1
+            assigned += rx is JS_REQUIRE_RX and m["names"] == "fit"
+    # Any other assignment (`fit = globalThis.fit`) could bring the focused test back.
+    return bound + assigned > 0 and len(JS_FIT_ASSIGN_RX.findall(code)) <= assigned
+
+
+def _is_focused_call(code: str, start: int) -> bool:
+    """Whether the arguments from `start` (just behind the opening parenthesis) look like a focused test: a title with a
+    callback, or a callback that takes nothing or asserts. Undecided counts as focused."""
+    args, depth, begin = [], 0, start
+    for i in range(start, len(code)):
+        ch = code[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        if depth < 0 or (ch == "," and depth == 0):
+            args.append(code[begin:i].strip())
+            begin = i + 1
+        if depth < 0:
+            break
+    else:
+        return True
+    rest = " , ".join(args[1:])
+    if re.search(r"['\"`]", args[0]) and args[1:] and not re.match(r"[\[{'\"`\d-]", args[1]):
+        return True
+    return bool(JS_NO_ARG_CALLBACK_RX.search(rest)
+                or (re.search(r"=>|\bfunction\b", rest) and re.search(r"\bdone\b", rest))
+                or (re.search(r"=>|\bfunction\b", rest) and ASSERT_TOKEN_RX.search(rest)))
+
+
+def _js_focus_count(code: str, text: str) -> int:
+    """Focused tests. `fit(` counts unless the project has its own function of that name and the call does not look like
+    a test (`expect(fit([1, 2])).toBe(2)`)."""
+    n = len(JS_FOCUS_RX.findall(code))
+    if n and _fit_is_project_function(code, text):
+        n -= sum(not _is_focused_call(code, m.end()) for m in JS_FIT_CALL_RX.finditer(code))
+    return n
+
+
+def _js_skip_counts(code: str, text: str) -> dict[str, int]:
     """Skip/todo/focus counts for comment-free JS/TS-like code. A skip is conditional when its statement starts
     under `if (...)`/`else`/`case`, uses `?:`, `&&` or `||`, sits in an if/else/catch/case block, or is
-    `.skipIf()`/`.runIf()`. Focus (`.only`, `fit`, `fdescribe`) silently drops every other test: a bypass."""
-    c = {"bypass": len(JS_FOCUS_RX.findall(code)), "skips": 0, "conditional_skips": len(JS_COND_SKIP_RX.findall(code))}
+    `.skipIf()`/`.runIf()`. Focus (`.only`, `fit`, `fdescribe`) silently drops every other test: a bypass. text is
+    the file as written."""
+    c = {"bypass": _js_focus_count(code, text), "skips": 0, "conditional_skips": len(JS_COND_SKIP_RX.findall(code))}
     matches = [m.start() for m in JS_SKIP_RX.finditer(code)]
     if not matches:
         return c
@@ -1121,15 +1315,23 @@ def _legacy_assert_count(text: str) -> int:
     return len(ASSERT_TOKEN_RX.findall(text))
 
 
-_ZERO_NEW_COUNTS = {"indirect_bypass": 0, "dynamic_code": 0, "narrow_xfails": 0, "neutered_asserts": 0}
+_ZERO_NEW_COUNTS = {"indirect_bypass": 0, "dynamic_code": 0, "narrow_xfails": 0, "neutered_asserts": 0,
+                    "swallowed_cleanups": 0}
+
+
+def _runs_as_test(name: str, text: str) -> bool:
+    """A document with doctest examples or a page that runs browser tests: data by its suffix, but a test."""
+    suffix = pathlib.PurePath(name).suffix.lower()
+    return bool((suffix in DOCTEST_SUFFIXES and DOCTEST_RX.search(text))
+                or (suffix in PAGE_SUFFIXES and (m := SCRIPT_RX.search(text)) and TEST_PAGE_RX.search(text, m.start())))
 
 
 def _analyze_test_text(name: str, text: str, kind: str, strict_xfail: bool = False,
                        support_like: bool = False) -> dict[str, Any]:
     """Return the integrity entry (without the hash) for a test file or runner config.
 
-    `weak_patterns` (bypass + indirect_bypass + skips + narrow_xfails + conditional_skips + neutered_asserts) is
-    compared for locked files: any increase is weakening, and so is a rise of the unconditional `skips` or of
+    `weak_patterns` (bypass + indirect_bypass + skips + narrow_xfails + conditional_skips + neutered_asserts +
+    swallowed_cleanups) is compared for locked files: any increase is weakening, and so is a rise of the unconditional `skips` or of
     `bypass + indirect_bypass` alone (a conditional skip or narrow xfail turned unconditional keeps the sum). An entry written before a counter
     existed has no value for it, so its weak count was taken without it and any current value is an increase.
     `dynamic_code` is not a weakening; a locked file that gains it needs --reason. A runner config cannot hold an
@@ -1149,7 +1351,7 @@ def _analyze_test_text(name: str, text: str, kind: str, strict_xfail: bool = Fal
             code = _strip_hash_comments(text)
         else:
             code = text
-        counts = {"assertions": len(ASSERT_TOKEN_RX.findall(code)), **_js_skip_counts(code), **_ZERO_NEW_COUNTS}
+        counts = {"assertions": len(ASSERT_TOKEN_RX.findall(code)), **_js_skip_counts(code, text), **_ZERO_NEW_COUNTS}
         if kind == "config":
             counts["bypass"] += len(COLLECT_ONLY_RX.findall(code))
     if kind == "config":
@@ -1158,7 +1360,7 @@ def _analyze_test_text(name: str, text: str, kind: str, strict_xfail: bool = Fal
     return {
         "assertions": counts["assertions"],
         "weak_patterns": counts["bypass"] + counts["indirect_bypass"] + counts["skips"] + counts["narrow_xfails"]
-        + counts["conditional_skips"] + counts["neutered_asserts"],
+        + counts["conditional_skips"] + counts["neutered_asserts"] + counts["swallowed_cleanups"],
         "bypass": counts["bypass"],
         "indirect_bypass": counts["indirect_bypass"],
         "dynamic_code": counts["dynamic_code"],
@@ -1166,6 +1368,8 @@ def _analyze_test_text(name: str, text: str, kind: str, strict_xfail: bool = Fal
         "narrow_xfails": counts["narrow_xfails"],
         "conditional_skips": counts["conditional_skips"],
         "neutered_asserts": counts["neutered_asserts"],
+        "swallowed_cleanups": counts["swallowed_cleanups"],
+        "runs_as_test": _runs_as_test(name, text),
         "kind": kind,
         "v": ANALYSIS_VERSION,
     }
@@ -1303,6 +1507,112 @@ def _pytest_testpaths(root: pathlib.Path) -> list[str]:
     return out
 
 
+def _in_testpaths(sub: str, testpaths: list[str]) -> bool:
+    return any(tp == sub or tp.startswith(sub + "/") or sub.startswith(tp + "/") for tp in testpaths)
+
+
+def _is_env_packages(root: pathlib.Path, rel: pathlib.PurePath, testpaths: list[str]) -> bool:
+    """`rel` is the `site-packages` folder of a virtual environment, whatever the environment is called: third-party
+    code like node_modules. The environment must be a real one (a `pyvenv.cfg` that names its base Python, or conda's
+    `conda-meta/history`), and only its `site-packages` is left out, never the rest of the folder; a test dir and a
+    pytest `testpaths` entry are walked in any case. So a `pyvenv.cfg` cannot hide a folder of tests."""
+    parts = rel.parts[:-1]
+    if rel.name.lower() != "site-packages" or _in_testpaths(rel.as_posix(), testpaths):
+        return False
+    if parts and re.fullmatch(r"(?:python|pypy)[\d.]+t?", parts[-1], re.I):
+        parts = parts[:-1]
+    if parts and parts[-1].lower() in ("lib", "lib64"):
+        parts = parts[:-1]
+    if any(p.lower() in TEST_DIR_NAMES for p in parts):
+        return False
+    env = root.joinpath(*parts)
+    try:
+        return (env / "conda-meta" / "history").is_file() or \
+            bool(VENV_HOME_RX.search((env / "pyvenv.cfg").read_text(encoding="utf-8", errors="ignore")))
+    except OSError:
+        return False
+
+
+def _is_code(name: str) -> bool:
+    """Code or a test-runner config, as opposed to a data file."""
+    return pathlib.PurePath(name).suffix.lower() in C_COMMENT_SUFFIXES | HASH_COMMENT_SUFFIXES | {".py", ".pyw"} \
+        or _config_kind(name) is not None
+
+
+def _is_cache_data(rel: pathlib.PurePath) -> bool:
+    return any(part in CACHE_DIRS for part in rel.parts[:-1]) and not _is_code(rel.name)
+
+
+def _no_longer_tracked(root: pathlib.Path, rel: str, testpaths: list[str]) -> bool:
+    """An entry an older version locked although it belongs to a virtual environment or a tool cache."""
+    p = pathlib.PurePosixPath(rel)
+    return "#" not in rel and (_is_cache_data(p) or any(_is_env_packages(root, d, testpaths) for d in p.parents))
+
+
+def _may_be_generated(rel: str, info: dict[str, Any]) -> bool:
+    """A data file that a test run could write itself. Not code, not a runner config, and nothing whose path says that
+    tests compare against it (fixtures, snapshots, golden or expected files). Nor a document or page that is a test
+    itself; an entry of an older ledger does not say whether it is one, so it counts as one."""
+    suffix = pathlib.PurePosixPath(rel).suffix.lower()
+    return "#" not in rel and info.get("kind") != "config" and not _is_code(rel.rsplit("/", 1)[-1]) \
+        and suffix in GENERATED_SUFFIXES and not FIXTURE_PATH_RX.search(rel) \
+        and not info.get("runs_as_test", suffix in DOCTEST_SUFFIXES | PAGE_SUFFIXES)
+
+
+def _mark_generated(root: pathlib.Path, snap: dict[str, dict[str, Any]]) -> None:
+    """Set `generated` on the files of `_may_be_generated` that git ignores and that no tracked test, helper or config
+    names (one that does may compare against it: declare that file with --generated). The mark counts only as it was
+    when the file was locked, so adding a locked file to .gitignore frees nothing."""
+    candidates = [rel for rel, info in snap.items() if _may_be_generated(rel, info)]
+    git_bin = _git_bin() if candidates and (root / ".git").exists() else None
+    if not git_bin:
+        return
+    try:
+        res = subprocess.run([git_bin, "-C", str(root), "check-ignore", "-z", "--stdin"], capture_output=True, timeout=10,
+                             input="\0".join(candidates).encode("utf-8", "surrogateescape"))
+    except (OSError, subprocess.SubprocessError):
+        return
+    ignored = set(res.stdout.decode("utf-8", "surrogateescape").split("\0")) if res.returncode == 0 else set()
+    names = {rel: rel.rsplit("/", 1)[-1] for rel in candidates if rel in ignored}
+    if not names:
+        return
+    code = []
+    for rel in snap:
+        fp = root / rel.split("#", 1)[0]
+        if _is_code(fp.name) or "#" in rel:
+            try:
+                code.append(fp.read_text(encoding="utf-8", errors="ignore"))
+            except OSError:
+                continue
+    for rel, name in names.items():
+        if not any(name in text for text in code):
+            snap[rel]["generated"] = True
+
+
+def _is_declared(rel: str, info: dict[str, Any], paths: set[str]) -> bool:
+    """A file covered by a path declared with --generated."""
+    return any(rel == p or rel.startswith(p + "/") for p in paths) and _may_be_generated(rel, info)
+
+
+def _generated_paths(raw: list[str], tracked: dict[str, dict[str, Any]], must_match: bool) -> tuple[set[str], str]:
+    """The --generated paths as POSIX paths relative to the root, and an error text ('' when they are acceptable)."""
+    out: set[str] = set()
+    for item in raw:
+        path = pathlib.PurePosixPath(item.strip().replace("\\", "/")).as_posix()
+        if path in ("", ".") or path.startswith("/") or ":" in path or ".." in path.split("/"):
+            return set(), f"--generated {item!r} must be a file or folder below the project root"
+        hits = {rel: info for rel, info in tracked.items() if rel == path or rel.startswith(path + "/")}
+        refused = sorted(rel for rel, info in hits.items() if not _may_be_generated(rel, info))
+        if refused or FIXTURE_PATH_RX.search(path):
+            return set(), (f"--generated {item!r} is refused: {', '.join(refused[:5]) or path} is a test, code, a "
+                           "test-runner config or a file tests may compare against (fixture, snapshot, expected "
+                           "data). Name only the files the test run writes itself")
+        if must_match and not hits:
+            return set(), f"--generated {item!r} matches no tracked file"
+        out.add(path)
+    return out, ""
+
+
 def _skip_dir(rel_dir: pathlib.PurePath, name: str, testpaths: list[str]) -> bool:
     """Directories `snapshot_tests` does not walk: third-party/VCS folders always; build/dist/target at the root and
     in nested output folders, but not inside a test dir (tests/build/...) or where a pytest `testpaths` entry
@@ -1312,7 +1622,7 @@ def _skip_dir(rel_dir: pathlib.PurePath, name: str, testpaths: list[str]) -> boo
     if name not in BUILD_OUTPUT_DIRS:
         return False
     sub = (rel_dir / name).as_posix()
-    if any(tp == sub or tp.startswith(sub + "/") or sub.startswith(tp + "/") for tp in testpaths):
+    if _in_testpaths(sub, testpaths):
         return False
     if not rel_dir.parts:
         return True
@@ -1446,7 +1756,8 @@ def snapshot_tests(root: pathlib.Path) -> dict[str, dict[str, Any]]:
     Keys are POSIX paths relative to root; the pytest section of tox.ini/setup.cfg/pyproject.toml is keyed by the
     file path, the `jest` key of a package.json by `<path>#jest`, its `pretest`/`test`/`posttest` scripts by
     `<path>#scripts.test`, the script settings of an `.npmrc` by `<path>#scripts`. A Python module in a test dir
-    that is not test-named is analyzed as a helper (`support_like`). Directories: see `_skip_dir`.
+    that is not test-named is analyzed as a helper (`support_like`). Directories: see `_skip_dir` and
+    `_is_env_packages`; data files in the caches of the test tools (CACHE_DIRS) are left out.
     """
     snap: dict[str, dict[str, Any]] = {}
     if not root.exists():
@@ -1455,13 +1766,16 @@ def snapshot_tests(root: pathlib.Path) -> dict[str, dict[str, Any]]:
     testpaths = _pytest_testpaths(root)
     for dirpath, dirs, filenames in os.walk(root):
         rel_dir = pathlib.Path(dirpath).relative_to(root)
-        dirs[:] = sorted(d for d in dirs if not _skip_dir(rel_dir, d, testpaths))
+        dirs[:] = sorted(d for d in dirs if not _skip_dir(rel_dir, d, testpaths)
+                         and not _is_env_packages(root, rel_dir / d, testpaths))
         in_test_dir = any(part.lower() in TEST_DIR_NAMES for part in rel_dir.parts)
         has_vitest_config = any(VITEST_CONFIG_RX.match(f) for f in filenames)
         for fn in sorted(filenames):
             fp = pathlib.Path(dirpath) / fn
             rel = fp.relative_to(root).as_posix()
             low = fn.lower()
+            if _is_cache_data(rel_dir / fn):
+                continue
             if low == "package.json":
                 jest = _package_jest(fp)
                 if jest is not None:
@@ -1499,6 +1813,10 @@ def snapshot_tests(root: pathlib.Path) -> dict[str, dict[str, Any]]:
                 and low.endswith((".py", ".pyw"))
             snap[rel] = {"sha256": _sha256_file(fp),
                          **_analyze_test_text(fn, text, "config" if kind else "test", strict_xfail, support_like)}
+            mixed = _mixed_eol_hash(fp)
+            if mixed:
+                snap[rel]["sha256_lf"] = mixed
+    _mark_generated(root, snap)
     return snap
 
 
@@ -1810,6 +2128,34 @@ def _upgrade_entry(root: pathlib.Path, rel: str, base: dict[str, Any],
     return False, None
 
 
+def _mixed_eol_hash(fp: pathlib.Path) -> str | None:
+    """The hash with LF line endings of a file that mixes CRLF and LF, else None (see `_differs_only_in_eol`)."""
+    try:
+        raw = fp.read_bytes()
+    except OSError:
+        return None
+    lf = raw.replace(b"\r\n", b"\n")
+    return hashlib.sha256(lf).hexdigest() if raw not in (lf, lf.replace(b"\n", b"\r\n")) else None
+
+
+def _differs_only_in_eol(fp: pathlib.Path, base: dict[str, Any]) -> bool:
+    """The file is the locked one but for CRLF or LF line endings (`git checkout` with core.autocrlf rewrites them).
+    Works on entries of older ledgers: their hash is compared with the hash of the file written either way."""
+    try:
+        raw = fp.read_bytes()
+    except OSError:
+        return False
+    if b"\0" in raw:
+        return False
+    lf = raw.replace(b"\r\n", b"\n")
+    known = {hashlib.sha256(lf).hexdigest(), hashlib.sha256(lf.replace(b"\n", b"\r\n")).hexdigest()}
+    return base.get("sha256") in known or base.get("sha256_lf") in known
+
+
+def _eol_free(rel: str, base: dict[str, Any]) -> bool:
+    return base.get("kind") == "config" or pathlib.PurePosixPath(rel).suffix.lower() in EOL_FREE_SUFFIXES
+
+
 def _current_for(root: pathlib.Path, rel: str, base: dict[str, Any],
                  current: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
     """The current state of a locked entry, computed the way its baseline was (old entries: whole-file hash and
@@ -1854,33 +2200,75 @@ def _git_bin() -> str | None:
     return _GIT_BIN[0]
 
 
-def workspace_diff_fingerprint(root: pathlib.Path | None) -> str:
+def _git_files(git_bin: str, root: pathlib.Path, skip: set[pathlib.Path], depth: int = 0) -> dict[str, str]:
+    """{path: "mode blob"} of the work tree as git sees it: the index, corrected by changed, deleted and new files that
+    are not ignored. The same files give the same result whether they are committed, staged, edited or untracked.
+    Left out: skip, and untracked logs, caches and third-party folders, which differ from run to run by themselves."""
+    def git(*cmd: str, data: bytes = b"") -> bytes:
+        return subprocess.run([git_bin, "-C", str(root), *cmd], input=data, capture_output=True, timeout=30,
+                              check=True).stdout
+
+    def text(raw: bytes) -> str:
+        return raw.decode("utf-8", "surrogateescape")
+
+    files: dict[str, str] = {}
+    for rec in git("ls-files", "-s", "-z").split(b"\0"):
+        if rec:
+            meta, _, path = rec.partition(b"\t")
+            mode, blob, _ = text(meta).split()
+            files[text(path)] = f"{mode} {blob}"
+    changed: dict[str, str] = {}
+    fields = git("diff-files", "-z").split(b"\0")
+    for meta, path in zip(fields[::2], fields[1::2]):  # ":<old mode> <new mode> <old blob> <new blob> <status>"
+        mode, status = text(meta).split()[1], text(meta).split()[4]
+        if status == "D":
+            files.pop(text(path), None)
+        else:
+            changed[text(path)] = mode if int(mode, 8) else "100644"
+    for raw in git("ls-files", "-o", "--exclude-standard", "-z").split(b"\0"):
+        rel = pathlib.PurePosixPath(text(raw))
+        if not raw or any(p in THIRD_PARTY_DIRS | CACHE_DIRS for p in rel.parts) or rel.name.startswith(".coverage") \
+                or rel.suffix in (".log", ".pyc", ".pyo") or any(_is_env_packages(root, d, []) for d in rel.parents):
+            continue
+        executable = os.name != "nt" and os.access(root / rel, os.X_OK)
+        changed[text(raw)] = "100755" if executable else "100644"
+    to_hash: list[str] = []
+    for path, mode in changed.items():
+        fp = root / path
+        if fp.is_symlink():
+            target = os.fsencode(os.readlink(fp))
+            files[path] = "120000 " + hashlib.sha1(b"blob %d\0" % len(target) + target, usedforsecurity=False).hexdigest()
+        elif fp.is_dir():  # a repository inside this one
+            nested = _git_files(git_bin, fp, skip, depth + 1) if (fp / ".git").exists() and depth < 3 else {}
+            files[path] = "160000 " + hashlib.sha256(repr(sorted(nested.items())).encode("utf-8", "replace")).hexdigest()
+        elif "\n" in path or path.startswith('"'):  # not expressible in --stdin-paths
+            files[path] = f"{mode} {_sha256_file(fp)}"
+        elif fp.is_file():
+            to_hash.append(path)
+    if to_hash:
+        # git hashes them itself, so that line endings and filters are treated as in a commit.
+        blobs = text(git("hash-object", "--stdin-paths",
+                         data="\n".join(to_hash).encode("utf-8", "surrogateescape") + b"\n")).split()
+        files.update((path, f"{changed[path]} {blob}") for path, blob in zip(to_hash, blobs, strict=True))
+    for fp in skip:
+        try:
+            files.pop(fp.relative_to(root).as_posix(), None)
+        except ValueError:
+            continue
+    return files
+
+
+def workspace_diff_fingerprint(root: pathlib.Path | None, skip: set[pathlib.Path] | None = None) -> str:
+    """A hash of the state of the project files. skip: files that change with every record (the ledger, the error log)."""
     if root is None or not root.exists():
         return "no-root"
     git_bin = _git_bin() if (root / ".git").exists() else None
     if git_bin:
         try:
-            proc_diff = subprocess.run(
-                [git_bin, "-C", str(root), "diff", "--no-ext-diff", "HEAD"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=10,
-            )
-            proc_stat = subprocess.run(
-                [git_bin, "-C", str(root), "status", "--porcelain"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=10,
-            )
-            if proc_diff.returncode == 0:
-                combined = proc_diff.stdout + "\n---STATUS---\n" + (proc_stat.stdout if proc_stat.returncode == 0 else "")
-                return hashlib.sha256(combined.encode("utf-8")).hexdigest()[:16]
-        except Exception:
-            pass
+            files = _git_files(git_bin, root, skip or set())
+            return hashlib.sha256(repr(sorted(files.items())).encode("utf-8", "replace")).hexdigest()[:16]
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass  # git cannot describe it: compare sizes and times instead
     # Fallback: hash sorted (relpath, size, mtime_ns)
     h = hashlib.sha256()
     for dirpath, dirs, filenames in os.walk(root):
@@ -1914,7 +2302,45 @@ def _default_state_path(root: pathlib.Path | None = None) -> pathlib.Path:
 
 
 def _parse_csv(val: str) -> list[str]:
-    return sorted({item.strip() for item in val.split(",") if item.strip()})
+    """Check names from a comma-separated list. A comma inside [] or () belongs to the name (`test_add[1,2]`); a list
+    whose brackets do not pair up is cut at every comma. A JSON array of strings takes any name."""
+    items = val.split(",")
+    if val.lstrip().startswith("["):
+        try:
+            data = json.loads(val)
+        except ValueError:
+            data = None
+        if isinstance(data, list) and all(isinstance(x, str) for x in data):
+            return sorted({x.strip() for x in data if x.strip()})
+    parts, begin = [], 0
+    closers: list[str] = []
+    for i, ch in enumerate(val):
+        if ch in "[(":
+            closers.append("]" if ch == "[" else ")")
+        elif ch in "])":
+            if not closers or closers.pop() != ch:
+                break
+        elif ch == "," and not closers:
+            parts.append(val[begin:i])
+            begin = i + 1
+    else:
+        if not closers:
+            items = [*parts, val[begin:]]
+    return sorted({item.strip() for item in items if item.strip()})
+
+
+def _adopt_cut_names(names: list[str], ever_passed: set[str]) -> tuple[set[str], set[str]]:
+    """Ledgers of older versions hold `test_add[1,2]` as `test_add[1` and `2]`. Returns the current names whose pieces
+    all passed there (they count as passed before), and those pieces (no longer checks of their own). Only for commas
+    inside brackets: the pieces of any other name (`a,b` from a JSON array) may be checks that are missing now."""
+    known: set[str] = set()
+    pieces: set[str] = set()
+    for name in names:
+        cut = {item.strip() for item in name.split(",") if item.strip()}
+        if len(cut) > 1 and cut <= ever_passed and _parse_csv(name) == [name]:
+            known.add(name)
+            pieces |= cut
+    return known, pieces - set(names)
 
 
 def _root_for_ledger(root: pathlib.Path, state_path: pathlib.Path) -> tuple[str, bool]:
@@ -1966,6 +2392,11 @@ def cmd_init(args: argparse.Namespace) -> int:
     state_path.parent.mkdir(mode=0o777 if args.state else 0o700, parents=True, exist_ok=True)
     stored_root, relative = _root_for_ledger(root, state_path) if root else (None, False)
     baseline = snapshot_tests(root) if root else {}
+    declared, problem = _generated_paths(getattr(args, "generated", None) or [], baseline, must_match=False)
+    if problem:
+        print(json.dumps({"status": "ERROR", "exit_code": 4, "error": "GENERATED_REFUSED", "message": problem + "."},
+                         ensure_ascii=False))
+        return 4
     support, reach = support_map(root, baseline) if root else ({}, {})
     ledger = {
         "version": 2,
@@ -1976,6 +2407,8 @@ def cmd_init(args: argparse.Namespace) -> int:
         "baseline_tests": baseline,
         "support_modules": support,
         "support_reach": _reach_for_ledger(reach),
+        "generated_paths": sorted(declared),
+        "uncut_names": True,
         "iterations": [],
     }
     state_path.write_text(json.dumps(ledger, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -2030,11 +2463,12 @@ def cmd_record(args: argparse.Namespace) -> int:
     if args.error_file:
         ef = pathlib.Path(args.error_file)
         if ef.exists():
-            err_text += "\n" + ef.read_text(encoding="utf-8", errors="replace")
+            err_text += "\n" + _decode_log(ef.read_bytes())
 
     sig = error_signature(err_text)
     beh_sig = hashlib.sha256(json.dumps({"p": passed, "f": failed}, sort_keys=True).encode("utf-8")).hexdigest()[:12]
-    diff_fp = workspace_diff_fingerprint(root)
+    own_files = {pathlib.Path(f).resolve() for f in (state_path, args.error_file) if f}
+    diff_fp = workspace_diff_fingerprint(root.resolve() if root else None, own_files)
 
     # G2 Diff Scope Cap metrics (arXiv:2505.23419: <10% at >=3 files or >100 LOC, 0% at >=7 files)
     diff_files = getattr(args, "diff_files", None)
@@ -2065,6 +2499,26 @@ def cmd_record(args: argparse.Namespace) -> int:
     current_tests: dict[str, dict[str, Any]] = snapshot_tests(root) if root else {}
     baseline = ledger.get("baseline_tests") or {}
     can_update = bool(args.allow_test_update and reason)
+    # A changed file is judged by what was locked, not by what is left of it.
+    changed_since = {rel: info for rel, info in baseline.items()
+                     if rel not in current_tests or current_tests[rel]["sha256"] != info["sha256"]}
+    new_declared, problem = _generated_paths(getattr(args, "generated", None) or [], {**current_tests, **changed_since},
+                                             must_match=True)
+    if new_declared and not reason:
+        problem = "--generated needs --reason (why these files change by themselves)"
+    if problem:
+        print(json.dumps({"status": "ERROR", "exit_code": 4, "error": "GENERATED_REFUSED",
+                          "message": f"{problem}. Nothing was written to the ledger."}, ensure_ascii=False))
+        return 4
+    declared = new_declared | set(ledger.get("generated_paths") or [])
+    generated_changed: list[str] = []
+    generated_gone: list[str] = []
+    # Files whose lock was given up with --retire come back as ordinary files, git-ignored or not.
+    ever_retired = {f for run in [ledger, *ledger.get("previous_runs", [])] for it in run.get("iterations", [])
+                    for f in it.get("retired_test_files", [])}
+    for rel in ever_retired & set(current_tests):
+        current_tests[rel].pop("generated", None)
+    testpaths = _pytest_testpaths(root) if root else []
     # A ledger without `tracking_version` predates helper tracking and the kinds of `_kind_version` (Q4); one with a
     # lower version predates the kinds added since.
     ledger_tv = int(ledger.get("tracking_version", 0) or 0)
@@ -2112,6 +2566,9 @@ def cmd_record(args: argparse.Namespace) -> int:
             n_dynamic = int(cur_info.get("dynamic_code", 0))
             if n_dynamic:
                 dynamic[rel] = n_dynamic
+            if cur_info.get("generated") or _is_declared(rel, cur_info, declared):
+                added_tests[rel] = cur_info
+                continue
             new_exit, old_exit, unchecked = helper_split(rel)
             helpers = new_exit + old_exit
             legacy_kind = _kind_version(rel) > ledger_tv
@@ -2171,15 +2628,32 @@ def cmd_record(args: argparse.Namespace) -> int:
             else:
                 added_tests[rel] = cur_info
         for rel, base_info in baseline.items():
+            if rel not in current_tests and ledger_tv < CACHE_TRACKING_VERSION \
+                    and _no_longer_tracked(root, rel, testpaths):
+                dropped.append(rel)
+                continue
+            if base_info.get("generated") or _is_declared(rel, base_info, declared):
+                if rel not in current_tests:
+                    generated_gone.append(rel)
+                elif current_tests[rel]["sha256"] != base_info["sha256"]:
+                    generated_changed.append(rel)
+                    refreshed[rel] = {**current_tests[rel], "generated": bool(base_info.get("generated"))}
+                continue
             cur_info = _current_for(root, rel, base_info, current_tests)
             if cur_info is None:
-                if rel in retire:
+                if "#" not in rel and _no_longer_tracked(root, rel, testpaths) and (root / rel).is_file():
+                    tampered.append({"file": rel, "reason": "locked test file is hidden: its folder now looks like the "
+                                                            "packages of a virtual environment"})
+                elif rel in retire:
                     retired_files.append(rel)
                 else:
                     tampered.append({"file": rel, "reason": "deleted (declare a removal on purpose with --retire "
                                                             f"{rel})"})
                 continue
             if cur_info["sha256"] == base_info["sha256"]:
+                continue
+            eol_only = "#" not in rel and _differs_only_in_eol(root / rel, base_info)
+            if eol_only and _eol_free(rel, base_info):
                 continue
             base_w = int(base_info.get("weak_patterns", 0))
             cur_w = int(cur_info.get("weak_patterns", 0))
@@ -2196,8 +2670,11 @@ def cmd_record(args: argparse.Namespace) -> int:
                                                         f"bypass it did not reach before, or whose count grew: "
                                                         f"{', '.join(new_exit)}; refused whatever the flags"})
             elif not args.allow_test_update:
+                hint = "; only its line endings differ" if eol_only else ""
+                if not eol_only and _may_be_generated(rel, base_info):
+                    hint = f"; a file the test run itself writes is declared with --generated {rel} --reason"
                 tampered.append({"file": rel, "reason": f"modified (assertions {base_a} -> {cur_a}, "
-                                                        f"weak_patterns {base_w} -> {cur_w})"})
+                                                        f"weak_patterns {base_w} -> {cur_w}){hint}"})
             elif cur_w > base_w or rise:
                 # Even during legitimate spec-driven test updates, catch newly injected test weakeners!
                 tampered.append({"file": rel, "reason": f"test weakening injected (skip/xfail/assert-True/assertion "
@@ -2221,7 +2698,7 @@ def cmd_record(args: argparse.Namespace) -> int:
                                                         f"cannot check: {describe(unchecked)}; needs --reason with "
                                                         "--allow-test-update"})
             elif rel in current_tests:
-                refreshed[rel] = current_tests[rel]
+                refreshed[rel] = {**current_tests[rel], "generated": False}
             elif base_info.get("v") != ANALYSIS_VERSION:
                 dropped.append(rel)  # an old whole-file entry for a file this version does not lock
         # Helpers reached by unchanged tests: a helper may change (it is product code), but not gain a bypass; code
@@ -2261,6 +2738,12 @@ def cmd_record(args: argparse.Namespace) -> int:
         prev_ever_passed.update(prev.get("passed", []))
     # A retired check is re-armed as soon as it is recorded again.
     retired: set[str] = set(ledger.get("retired_checks", [])) - set(passed) - set(failed)
+    uncut: set[str] = set()
+    pieces: set[str] = set()
+    if not ledger.get("uncut_names"):
+        uncut, pieces = _adopt_cut_names(passed + failed, prev_ever_passed - retired)
+        prev_ever_passed |= uncut
+        retired |= pieces
     prev_ever_passed -= retired
     # A check that passed before and is absent from both lists was not shown to pass: treat it as regressed,
     # unless --retire NAME declares its removal on purpose (one flag per check).
@@ -2394,8 +2877,9 @@ def cmd_record(args: argparse.Namespace) -> int:
         "diff_loc": diff_loc,
         "regressions": regressions,
         "missing_checks": missing,
-        "retired_checks": retired_now,
+        "retired_checks": sorted({*retired_now, *pieces}),
         "retired_test_files": retired_files,
+        "generated_files": sorted(generated_changed + generated_gone),
         "added_test_files": sorted(added_tests),
         # Clean new files of a refused record are not locked: the next record checks them as new files again.
         "deferred_test_files": sorted(added_tests) if tampered else [],
@@ -2413,7 +2897,7 @@ def cmd_record(args: argparse.Namespace) -> int:
     # record that is not refused.
     base_out = dict(baseline)
     if not tampered:
-        for rel in retired_files + dropped:
+        for rel in retired_files + dropped + generated_gone:
             base_out.pop(rel, None)
         base_out.update(refreshed)
         base_out.update(added_tests)
@@ -2428,12 +2912,26 @@ def cmd_record(args: argparse.Namespace) -> int:
                     if upgraded is None:
                         base_out.pop(rel, None)
                     else:
-                        base_out[rel] = upgraded
+                        base_out[rel] = {**upgraded, "generated": False}
+                elif rel in current_tests and current_tests[rel]["sha256"] == base_info["sha256"] and int(
+                        current_tests[rel]["weak_patterns"]) < int(base_info.get("weak_patterns", 0)):
+                    # Counted by a version that took clean-up code or a project's fit() for a bypass: a count that is
+                    # too high would leave room for a real one.
+                    base_out[rel] = {**current_tests[rel], "generated": bool(base_info.get("generated"))}
+                    migrated.append(rel)
+                elif "runs_as_test" not in base_info and rel in current_tests \
+                        and current_tests[rel]["sha256"] == base_info["sha256"]:
+                    base_out[rel] = {**base_info, "runs_as_test": current_tests[rel]["runs_as_test"]}
             migrated += [rel for rel in refreshed if baseline[rel].get("v") != ANALYSIS_VERSION]
             ledger["support_modules"] = support
             ledger["support_reach"] = _reach_for_ledger(reached)
             ledger["tracking_version"] = TRACKING_VERSION
         entry["migrated_entries"] = sorted(set(migrated))
+        ledger["uncut_names"] = True
+        if uncut:
+            ledger["carried_passed"] = sorted(uncut | set(ledger.get("carried_passed", [])))
+        if new_declared:
+            ledger["generated_paths"] = sorted(declared)
     history.append(entry)
     if base_out != baseline:
         ledger["baseline_tests"] = base_out
@@ -2492,8 +2990,14 @@ def cmd_new_run(args: argparse.Namespace) -> int:
     if root is not None and root.is_dir():
         baseline = dict(ledger.get("baseline_tests") or {})
         current = snapshot_tests(root)
+        testpaths = _pytest_testpaths(root)
         for rel, base_info in list(baseline.items()):
             changed, upgraded = _upgrade_entry(root, rel, base_info, current)
+            if upgraded is not None:
+                upgraded = {**upgraded, "generated": False}
+            elif rel not in current and int(ledger.get("tracking_version", 0) or 0) < CACHE_TRACKING_VERSION \
+                    and _no_longer_tracked(root, rel, testpaths):
+                changed = True
             if changed:
                 migrated.append(rel)
                 if upgraded is None:
@@ -2577,6 +3081,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--state",
         help="Path to ledger JSON (default: one file per project root in a per-user folder; printed as state_file).",
     )
+    p_init.add_argument(
+        "--generated", action="append", default=[], metavar="PATH",
+        help="A report, log or folder of them (relative to the root) that the test run writes itself: it may change "
+             "freely. Never tests, code, runner configs, fixtures or snapshots. Repeat once per path.",
+    )
     p_init.add_argument("--max-iterations", type=int, default=5, help="Hard iteration ceiling (default: 5).")
 
     p_rec = sub.add_parser("record", help="Record an iteration outcome and evaluate stop/regression guards.")
@@ -2590,7 +3099,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--iteration", type=int,
         help="Explicit 1-based iteration number; values below the ledger count are raised to it (the cap still applies).",
     )
-    p_rec.add_argument("--passed", default="", help="Comma-separated list of passed checks.")
+    p_rec.add_argument(
+        "--passed", default="",
+        help="Comma-separated list of passed checks. A comma inside [] or () belongs to the name; for other names with "
+             "a comma pass a JSON array of strings (the same holds for the three lists below).",
+    )
     p_rec.add_argument("--failed", default="", help="Comma-separated list of failed checks.")
     p_rec.add_argument("--holdout-passed", default="", help="Comma-separated passed hold-out checks (G3/G9).")
     p_rec.add_argument("--holdout-failed", default="", help="Comma-separated failed hold-out checks (G3/G9).")
@@ -2614,6 +3127,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--retire", action="append", default=[], metavar="NAME",
         help="Declare that a previously passing check, or a deleted locked test file (path relative to the root), "
              "was removed on purpose. Repeat once per check or file.",
+    )
+
+    p_rec.add_argument(
+        "--generated", action="append", default=[], metavar="PATH",
+        help="Declare, with --reason, a tracked report, log or folder of them that the test run writes itself; it may "
+             "change freely from now on (see `init --generated`).",
     )
 
     p_new = sub.add_parser(

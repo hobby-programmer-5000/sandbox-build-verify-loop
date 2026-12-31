@@ -22,12 +22,15 @@ Exit codes:
   2  Baseline test command failed before any mutation
   4  Invalid arguments, missing path, a --source outside --root, a source that does not parse, a test command
      that cannot be started (incl. a Windows .cmd/.bat launcher whose path or arguments hold cmd.exe
-     metacharacters & | < > ^ %), or no mutable operators found (always with a JSON error under --json)
+     metacharacters & | < > ^ %), no mutable operators found, or tests that import another copy of the source than the
+     mutated one (an installed package) so that nothing was tested (always with a JSON error under --json)
+Stopping the script (Ctrl+C, SIGTERM, a closed terminal) stops the running test command first.
 """
 from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import copy
 import json
 import os
@@ -38,16 +41,18 @@ import signal
 import subprocess
 import sys
 import tempfile
-from typing import Any
+import time
+from collections.abc import Callable, Iterator
+from typing import Any, NoReturn
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
-IGNORE_DIRS = shutil.ignore_patterns(
-    ".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", "target", ".vite"
-)
+IGNORE_DIRS = shutil.ignore_patterns(".git", "node_modules", ".venv", "venv", "__pycache__", ".vite")
+# Usually build output, left out of the sandbox unless the folder holds source (see `_copy_filter`).
+BUILD_OUTPUT_DIRS = frozenset({"dist", "build", "target"})
 
 CMP_SWAPS: dict[type[ast.cmpop], type[ast.cmpop]] = {
     ast.Lt: ast.LtE,
@@ -221,11 +226,76 @@ def _safe_which(name: str) -> str | None:
     return None
 
 
+def _tracked_dirs(root: pathlib.Path) -> set[str]:
+    """Folders below root that hold files tracked by git (POSIX paths relative to root); empty without git."""
+    git = _safe_which("git")
+    if not git:
+        return set()
+    try:
+        res = subprocess.run([git, "-c", "core.fsmonitor=false", "-C", str(root), "ls-files", "-z"],
+                             stdin=subprocess.DEVNULL, capture_output=True, timeout=10, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    if res.returncode != 0:
+        return set()
+    files = res.stdout.decode("utf-8", "surrogateescape").split("\0")
+    return {d.as_posix() for f in files if f for d in pathlib.PurePosixPath(f).parents}
+
+
+def _copy_filter(root: pathlib.Path, source: pathlib.Path) -> Callable[[str, list[str]], set[str]]:
+    """The `ignore` function for copying the project. A folder named build, dist or target is copied when it is source:
+    it holds the file to mutate, Python modules of its own, or files tracked by git."""
+    tracked: list[set[str]] = []
+
+    def is_source(d: pathlib.Path) -> bool:
+        if source.is_relative_to(d) or any(d.glob("*.py")):
+            return True
+        if not tracked:
+            tracked.append(_tracked_dirs(root))
+        return d.relative_to(root).as_posix() in tracked[0]
+
+    def ignore(folder: str, names: list[str]) -> set[str]:
+        here = pathlib.Path(folder)
+        return set(IGNORE_DIRS(folder, names)) | {
+            n for n in names if n in BUILD_OUTPUT_DIRS and (here / n).is_dir() and not is_source(here / n)}
+
+    return ignore
+
+
+@contextlib.contextmanager
+def _catch_stop_signals() -> Iterator[list[int]]:
+    """Note Ctrl+C, SIGTERM, SIGHUP and (Windows) Ctrl+Break or a closed console in the yielded list instead of ending at
+    once: the started program sits in its own process group, so it gets none of them and has to be stopped first.
+    A signal that is ignored (nohup) or has a handler of its own stays as it is."""
+    caught: list[int] = []
+    previous: dict[int, Any] = {}
+    try:
+        for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"):
+            sig = getattr(signal, name, None)
+            if sig is not None and signal.getsignal(sig) in (signal.SIG_DFL, signal.default_int_handler):
+                try:
+                    previous[sig] = signal.signal(sig, lambda signum, _frame: caught.append(signum))
+                except ValueError:  # only the main thread can set handlers
+                    break
+        yield caught
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+def _end_as_signalled(signum: int) -> None:
+    """End the way the signal would have: KeyboardInterrupt for Ctrl+C, else exit status 128 + signal number."""
+    if signum == signal.SIGINT:
+        raise KeyboardInterrupt
+    raise SystemExit(128 + signum)
+
+
 def _kill_tree(pid: int) -> None:
     if os.name == "nt":
         # Full path: a bare name would be looked up in the current directory first.
         taskkill = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "taskkill.exe")
-        subprocess.run([taskkill, "/T", "/F", "/PID", str(pid)], capture_output=True, check=False)
+        subprocess.run([taskkill, "/T", "/F", "/PID", str(pid)], capture_output=True, check=False,
+                       creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)  # a second Ctrl+C must not end it half-way
     else:
         try:
             os.killpg(os.getpgid(pid), signal.SIGKILL)
@@ -258,12 +328,16 @@ def _resolve_program(cmd: list[str]) -> list[str]:
     return cmd
 
 
-def _run_test_cmd(cmd: list[str], cwd: pathlib.Path, timeout: float) -> tuple[int, str, bool]:
-    """Run the test command; returns (returncode, short message, timed_out). Raises OSError if it cannot start."""
+def _run_test_cmd(cmd: list[str], cwd: pathlib.Path, timeout: float,
+                  pythonpath: list[str] | None = None) -> tuple[int, str, bool]:
+    """Run the test command; returns (returncode, short message, timed_out). Raises OSError if it cannot start.
+    pythonpath replaces PYTHONPATH when given."""
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if pythonpath:
+        env["PYTHONPATH"] = os.pathsep.join(pythonpath)
     kwargs: dict[str, Any] = {
         "cwd": str(cwd),
         "stdout": subprocess.PIPE,
@@ -277,17 +351,114 @@ def _run_test_cmd(cmd: list[str], cwd: pathlib.Path, timeout: float) -> tuple[in
         kwargs["start_new_session"] = True
     else:
         kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-    proc = subprocess.Popen(_resolve_program(cmd), **kwargs)
+    cmd = _resolve_program(cmd)
+    with _catch_stop_signals() as stopped:
+        proc = subprocess.Popen(cmd, **kwargs)
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                # In short steps: on Windows a signal is not noticed while communicate() waits.
+                stdout, stderr = proc.communicate(timeout=max(0.0, min(0.2, deadline - time.monotonic())))
+                break
+            except subprocess.TimeoutExpired:
+                if not stopped and time.monotonic() < deadline:
+                    continue
+            _kill_tree(proc.pid)
+            try:
+                proc.communicate(timeout=3)
+            except Exception:
+                pass
+            if stopped:
+                break
+            return 124, f"Timed out after {timeout}s", True
+    if stopped:
+        _end_as_signalled(stopped[0])
+    return int(proc.returncode), (stderr or stdout).strip()[:240], False
+
+
+# Runs as `sitecustomize` of the test command's Python processes: notes from which files code named like the mutated
+# source is executed, then hands over to the real sitecustomize, if there is one.
+_LOAD_WATCHER = """import os, sys
+
+def _watch(event, args, seen=set(), os=os, name={name!r}, log={log!r}):
+    if event != "exec":
+        return
     try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-        return int(proc.returncode), (stderr or stdout).strip()[:240], False
-    except subprocess.TimeoutExpired:
-        _kill_tree(proc.pid)
+        path = args[0].co_filename
+        if os.path.basename(path) == name and path not in seen:
+            seen.add(path)
+            with open(log, "a", encoding="utf-8") as fh:
+                fh.write(os.path.realpath(path) + "\\n")
+    except Exception:
+        pass
+
+sys.addaudithook(_watch)
+_here = os.path.dirname(os.path.abspath(__file__))
+sys.path[:] = [p for p in sys.path if os.path.abspath(p) != _here]
+_this = sys.modules.pop("sitecustomize", None)
+try:
+    import sitecustomize
+except ImportError:
+    sys.modules["sitecustomize"] = _this
+"""
+
+
+def _find_loaded_copy(cmd: list[str], sandbox: pathlib.Path, source: pathlib.Path, tree: ast.Module, src_bytes: bytes,
+                      timeout: float, pythonpath: list[str]) -> tuple[bool, str | None]:
+    """Run the tests once on the unmutated code to learn which copy of the source they execute: (the sandbox copy was
+    executed, path of another copy with the same content that was executed). The sandbox copy reports itself through an
+    added statement, any other copy is noticed by `_LOAD_WATCHER`."""
+    work = sandbox.parent / "loaded"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir()
+    marker, log = work / "copy", work / "log"
+    (work / "sitecustomize.py").write_text(_LOAD_WATCHER.format(name=source.name, log=str(log)), encoding="utf-8")
+    marked = copy.deepcopy(tree)
+    at = 0
+    while at < len(marked.body) and (
+            (isinstance(marked.body[at], ast.Expr) and isinstance(getattr(marked.body[at], "value", None), ast.Constant))
+            or (isinstance(marked.body[at], ast.ImportFrom) and getattr(marked.body[at], "module", "") == "__future__")):
+        at += 1  # a docstring and `from __future__` imports stay first
+    marked.body[at:at] = ast.parse(f"try:\n    open({str(marker)!r}, 'a').close()\nexcept OSError:\n    pass\n").body
+    source.write_bytes((ast.unparse(ast.fix_missing_locations(marked)) + "\n").encode("utf-8"))
+    try:
+        _run_test_cmd(cmd, sandbox, timeout, [str(work), *pythonpath])
+    finally:
+        source.write_bytes(src_bytes)
+    if marker.exists():
+        return True, None
+    for line in log.read_text(encoding="utf-8").splitlines() if log.exists() else []:
         try:
-            proc.communicate(timeout=3)
-        except Exception:
-            pass
-        return 124, f"Timed out after {timeout}s", True
+            if pathlib.Path(line).read_bytes().splitlines() == src_bytes.splitlines():
+                return False, line
+        except OSError:
+            continue
+    return False, None
+
+
+def _sandbox_pythonpath(root: pathlib.Path, sandbox: pathlib.Path) -> list[str]:
+    """The entries of PYTHONPATH, those inside the project pointing into its sandbox copy."""
+    out = []
+    for entry in filter(None, os.environ.get("PYTHONPATH", "").split(os.pathsep)):
+        if os.path.isabs(entry):
+            try:
+                entry = str(sandbox / pathlib.Path(entry).resolve().relative_to(root))
+            except ValueError:
+                pass
+        out.append(entry)
+    return out
+
+
+def _import_roots(source: pathlib.Path, sandbox: pathlib.Path) -> list[str]:
+    """The folders in the sandbox from which the source can be imported, outermost first: above its regular packages, and
+    every folder further up (namespace packages have no `__init__.py`)."""
+    d = source.parent
+    while d != sandbox and (d / "__init__.py").is_file():
+        d = d.parent
+    roots = [d]
+    while roots[0] != sandbox:
+        roots.insert(0, roots[0].parent)
+    return [str(r) for r in roots]
 
 
 def run_mutant_smoke(
@@ -326,11 +497,12 @@ def run_mutant_smoke(
 
     with tempfile.TemporaryDirectory(prefix="mutant_smoke_", ignore_cleanup_errors=True) as td:
         sandbox = pathlib.Path(td) / "work"
-        shutil.copytree(root, sandbox, ignore=IGNORE_DIRS)
+        shutil.copytree(root, sandbox, ignore=_copy_filter(root, src_abs))
+        pythonpath = _sandbox_pythonpath(root, sandbox)
 
         # 1. Confirm baseline passes in isolated sandbox
         try:
-            base_rc, base_msg, _ = _run_test_cmd(test_cmd, sandbox, timeout)
+            base_rc, base_msg, _ = _run_test_cmd(test_cmd, sandbox, timeout, pythonpath)
         except (OSError, ValueError) as exc:
             return {"status": "ERROR", "exit_code": 4, "message": f"Cannot start test command {test_cmd[0]!r}: {exc}"}
         if base_rc != 0:
@@ -346,12 +518,37 @@ def run_mutant_smoke(
         results: list[dict[str, Any]] = []
         killed = timed_out = equiv = 0
         src_lines = src_text.splitlines()
+        loaded: bool | None = None  # whether the tests execute the sandbox copy; a kill proves it
+        other_copy: str | None = None
+        queue = list(selected)
 
-        for site in selected:
+        while queue:
+            site = queue.pop(0)
             mutated_tree = _apply_mutation(tree, site["id"], extended_operators)
             ast.fix_missing_locations(mutated_tree)
             sandbox_src.write_bytes((ast.unparse(mutated_tree) + "\n").encode("utf-8"))
-            rc, _, was_timeout = _run_test_cmd(test_cmd, sandbox, timeout)
+            rc, _, was_timeout = _run_test_cmd(test_cmd, sandbox, timeout, pythonpath)
+            if rc == 0 and not killed and loaded is None:
+                # The first survivor: it says something about the tests only if they ran the mutated copy.
+                look = (test_cmd, sandbox, sandbox_src, tree, src_bytes, timeout)
+                loaded, other_copy = _find_loaded_copy(*look, pythonpath)
+                if other_copy:
+                    # An editable or regular install came first on sys.path: put the sandbox before it, start over.
+                    pythonpath = [*_import_roots(sandbox_src, sandbox), *pythonpath]
+                    if _run_test_cmd(test_cmd, sandbox, timeout, pythonpath)[0] == 0:
+                        loaded, _ = _find_loaded_copy(*look, pythonpath)
+                    if not loaded:
+                        return {
+                            "status": "ERROR",
+                            "exit_code": 4,
+                            "message": f"The tests import {other_copy} instead of the mutated copy of "
+                                       f"{source_rel.as_posix()}, so no mutant was tested and nothing is known about "
+                                       "the tests. Run them against the project folder (uninstall the package from "
+                                       "this environment, or use one without it).",
+                        }
+                    queue, results = list(selected), []
+                    killed = timed_out = equiv = 0
+                    continue
             entry: dict[str, Any] = {**site, "test_rc": rc}
             if was_timeout:
                 timed_out += 1
@@ -385,6 +582,12 @@ def run_mutant_smoke(
             f"{timed_out} mutant(s) timed out and were NOT counted as killed; a slow failure report and a hang "
             "look the same. Re-run with a larger --timeout or make failures fast."
         )
+    if other_copy:
+        warnings.append(f"the tests import {other_copy} (an installed copy); they were run with the sandbox first on "
+                        "PYTHONPATH instead")
+    if loaded is False:
+        warnings.append(f"the tests never executed the mutated copy of {source_rel.as_posix()}: they do not import or "
+                        "run this file, or they use another copy of it")
     survivors = [r["id"] for r in results if r["result"] == "SURVIVED"]
     if survivors:
         warnings.append(
@@ -416,8 +619,22 @@ def run_mutant_smoke(
     }
 
 
-def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
+class _Parser(argparse.ArgumentParser):
+    """argparse ends with 2 on a wrong option, which here means that the baseline tests failed: use 4 as documented."""
+
+    json_errors = False
+
+    def error(self, message: str) -> NoReturn:
+        if self.json_errors:
+            print(json.dumps({"status": "ERROR", "exit_code": 4, "message": message}), file=sys.stderr)
+        else:
+            self.print_usage(sys.stderr)
+            print(f"{self.prog}: error: {message}", file=sys.stderr)
+        raise SystemExit(4)
+
+
+def build_parser() -> _Parser:
+    p = _Parser(
         description=(
             "Isolated 1-Mutant sensitivity smoke checker (copies project to temp dir, never mutates workspace). "
             "Exit codes: 0=killed>=min, 1=insufficient kills (tautological tests), 2=baseline failed, 4=bad args."
@@ -460,7 +677,9 @@ def _parse_equivalent(items: list[str]) -> dict[int, str]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    parser.json_errors = "--json" in (sys.argv[1:] if argv is None else argv)
+    args = parser.parse_args(argv)
     root = pathlib.Path(args.root).resolve()
     if not root.is_dir():
         print(json.dumps({"status": "ERROR", "exit_code": 4, "message": f"Root not found: {root}"}) if args.json else f"[FAIL] Root not found: {root}", file=sys.stderr)
@@ -470,7 +689,12 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(json.dumps({"status": "ERROR", "exit_code": 4, "message": str(exc)}) if args.json else f"[FAIL] {exc}", file=sys.stderr)
         return 4
-    cmd = shlex.split(args.test_cmd, posix=(os.name != "nt"))
+    try:
+        cmd = shlex.split(args.test_cmd, posix=(os.name != "nt"))
+    except ValueError as exc:
+        parser.error(f"--test-cmd {args.test_cmd!r}: {exc}")
+    if not cmd:
+        parser.error("--test-cmd is empty")
     if os.name == "nt":
         # On Windows posix=False preserves outer quotes around paths with spaces; strip matching pairs
         cmd = [
